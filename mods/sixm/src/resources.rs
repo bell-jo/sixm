@@ -32,6 +32,7 @@
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
+//!   `player_died(p, death)`, `player_respawned(p)` (other players'),
 //!   `server_notice(text)`, `resource_started(name)`.
 //!
 //! What scripts can't do: run sixm's own commands (join, name, spawn...),
@@ -668,6 +669,8 @@ pub fn queue(e: &Event) {
             | Event::Notice(_)
             | Event::Joined(_)
             | Event::Left(_)
+            | Event::Died { .. }
+            | Event::Respawned(_)
     ) {
         with_rt(|rt| rt.queue.push(e.clone()));
     }
@@ -1276,8 +1279,32 @@ impl Runtime {
                 let name = self.shared.borrow().view.as_ref().and_then(|v| v.players.get(&id).map(|p| p.name.clone()));
                 self.fire_all(m, "player_left", &[serde_json::json!({"id": id, "name": name})]);
             }
+            Event::Died { id, killer, weapon } => {
+                let (p, death) = self.death_args(id, killer, weapon);
+                self.fire_all(m, "player_died", &[p, death]);
+            }
+            Event::Respawned(id) => {
+                let p = self.player_args(id);
+                self.fire_all(m, "player_respawned", &[p]);
+            }
             _ => {}
         }
+    }
+
+    /// `{id, name}` of a player in view (`name` is nil once they are gone).
+    fn player_args(&self, id: u32) -> Json {
+        let name = self.shared.borrow().view.as_ref().and_then(|v| v.players.get(&id).map(|p| p.name.clone()));
+        serde_json::json!({"id": id, "name": name})
+    }
+
+    /// What `player_died` gets: the player, and `{weapon, killer}` (no
+    /// `killer` when the game named none).
+    fn death_args(&self, id: u32, killer: Option<u32>, weapon: u64) -> (Json, Json) {
+        let mut death = serde_json::json!({"weapon": weapon});
+        if let Some(k) = killer {
+            death["killer"] = Json::from(k);
+        }
+        (self.player_args(id), death)
     }
 
     fn fire_all(&self, m: &Mod, event: &str, args: &[Json]) {
@@ -1476,6 +1503,9 @@ impl Runtime {
             // Where the runner's capture does not keep the input from the
             // game (the stock runner with sixm_host), this does.
             crate::game_input::set_blocked(keep);
+            if let Some(note) = crate::game_input::take_note() {
+                for line in note.lines() { m.log(line); }
+            }
             self.capturing = keep;
         }
         if keep {
@@ -1537,7 +1567,15 @@ impl Runtime {
             m.want_text(text);
             self.texting = text;
         }
-        let typed: String = if text { m.typed().into_iter().collect() } else { String::new() };
+        // While sixm holds the input the message hook sees the typing; the
+        // host may not, with the key presses kept from everyone.
+        let ours = crate::game_input::take_typed();
+        let typed: String = if text {
+            let host: String = m.typed().into_iter().collect();
+            ours.unwrap_or(host)
+        } else {
+            String::new()
+        };
         let wheel = crate::ui::take_wheel_notches();
         if console_open {
             console::typed(m, &typed);
@@ -2781,4 +2819,14 @@ fn a_group_spot_is_a_slot_and_a_centre() {
     for bad in ["", "5", "64 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
         assert_eq!(group_spot(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn a_death_tells_the_player_and_the_killer_only_when_named() {
+    let rt = Runtime::default();
+    let (p, death) = rt.death_args(4, Some(9), 7);
+    assert_eq!((p, death), (serde_json::json!({"id": 4, "name": null}), serde_json::json!({"weapon": 7, "killer": 9})));
+    let (_, death) = rt.death_args(4, None, 0);
+    assert_eq!(death, serde_json::json!({"weapon": 0}));
+    assert!(matches!(&death, Json::Object(o) if !o.contains_key("killer")));
 }
