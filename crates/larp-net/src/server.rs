@@ -41,11 +41,14 @@ use character_names::Claims;
 pub struct BuildPolicy {
     pub min_build: u32,
     pub refuse: bool,
+    /// Only games on this server's own build get in, newer ones neither.
+    /// `min_build` and `refuse` say nothing then.
+    pub same: bool,
 }
 
 impl Default for BuildPolicy {
     fn default() -> Self {
-        Self { min_build: crate::BUILD, refuse: false }
+        Self { min_build: crate::BUILD, refuse: false, same: false }
     }
 }
 
@@ -55,7 +58,16 @@ impl BuildPolicy {
         self.min_build.min(crate::BUILD)
     }
 
+    /// What a game on another build than this server's is turned away
+    /// with, where only the server's own is let in.
+    fn other_build(self, build: Option<u32>) -> Option<String> {
+        (self.same && build != Some(crate::BUILD)).then(|| crate::same_build::refusal(crate::BUILD, build))
+    }
+
     fn notice(self, build: Option<u32>) -> Option<String> {
+        if self.same {
+            return None;
+        }
         let min = self.minimum();
         if min == 0 || build.is_some_and(|n| n >= min) {
             return None;
@@ -91,6 +103,10 @@ pub struct ServerOptions {
     /// For tests: behave as if behind a home router.
     pub behind_router: bool,
     pub held: bool,
+    /// Wanted levels in free roam (`wanted` in server.toml, on by default).
+    /// Off: the welcome leaves out [`crate::world::SHARED_WANTED`], and the
+    /// games keep the police away as on a server from before it.
+    pub wanted: bool,
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
@@ -177,7 +193,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, fluxer: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, fluxer: None }
     }
 }
 
@@ -256,6 +272,7 @@ pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 
 #[path = "admin_moves.rs"]
 mod admin_moves;
+mod wanted;
 pub use admin_moves::Moves;
 
 struct Peer {
@@ -286,6 +303,7 @@ struct Peer {
     raw_pose: Option<([f32;3], Instant)>,
     driver_hold: Option<(u32, Instant)>,
     seat_parent: Option<u32>,
+    wanted: Option<wanted::Report>,
     passenger_at: Option<Instant>,
     driver_at: Option<Instant>,
     /// The seat of their last admitted link ([`crate::proto::NO_SEAT`] if none).
@@ -461,6 +479,8 @@ impl ObjectRelay {
 
 struct Hub {
     held: bool,
+    /// [`ServerOptions::wanted`].
+    wanted: bool,
     things: things::Ledger,
     rules: HostRules,
     bans: bans::Bans,
@@ -672,6 +692,7 @@ impl Hub {
             p.raw_pose=None;
             p.driver_hold=None;
             p.seat_parent=None;
+            p.wanted=None;
             p.passenger_at=None;
             p.driver_at=None;
             p.population = None;
@@ -1173,6 +1194,36 @@ impl Handle {
             if !h.bans.remove(id) { return "No such ban.".into() }
             return self.save_bans(h, src, format!("Removed ban {id}."));
         }
+        // `ban fluxer:<id>` in the server window: an account, online or not.
+        if action == "ban" && src == 0 && id == 0 {
+            let Some(account) = selected
+                .and_then(|s| s.strip_prefix("fluxer:"))
+                .filter(|a| crate::fluxer::valid_id(a))
+            else {
+                return "Use ban fluxer:<id> [reason].".into();
+            };
+            let held = h.bans.holding("", Some(account));
+            let Some(n) = held.or_else(|| {
+                h.bans
+                    .add_signed(String::new(), Some(account.into()), "", "console", reason)
+            }) else {
+                return "Ban not added.".into();
+            };
+            for p in h
+                .peers
+                .values()
+                .filter(|p| p.fluxer.as_ref().is_some_and(|a| a.id == account))
+            {
+                close_kicked(&p.conn, &format!("banned from this server. {reason}"));
+            }
+            if held.is_some() {
+                drop(h);
+                let result = format!("fluxer:{account} is already banned (ban {n}).");
+                (self.log)(format!("#{src}: {result}"));
+                return result;
+            }
+            return self.save_bans(h, src, format!("Banned fluxer:{account} (ban {n})."));
+        }
         let serial = session.unwrap_or_default();
         if action == "list" {
             if let Some(actor) = actor {
@@ -1193,7 +1244,20 @@ impl Handle {
             let by = actor.map_or_else(|| "console".into(), |p| format!("#{src} {}", p.info.name));
             let info = target.info.clone();
             let conn = target.conn.clone();
-            let Some(n) = h.bans.add(info.key, &info.name, &by, reason) else { return "Ban not added.".into() };
+            // Their Fluxer account too, where it was proved: a new key
+            // signed in with it is refused as well.
+            let fluxer = target.fluxer.as_ref().map(|a| a.id.clone());
+            // Another session of a banned account: that ban covers them.
+            if let Some(n) = h.bans.holding(&info.key, fluxer.as_deref()) {
+                close_kicked(&conn, &format!("banned from this server. {reason}"));
+                drop(h);
+                let result = format!("#{id} is already banned (ban {n}); disconnected.");
+                (self.log)(format!("#{src}: {result}"));
+                return result;
+            }
+            let Some(n) = h.bans.add_signed(info.key, fluxer, &info.name, &by, reason) else {
+                return "Ban not added.".into();
+            };
             // Still "kicked: ..." first: that is what every build shows and
             // doesn't reconnect after.
             close_kicked(&conn, &format!("banned from this server. {reason}"));
@@ -1494,6 +1558,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         fluxer: options.fluxer.clone().map(Arc::new),
         resources: BTreeMap::new(),
         held: options.held,
+        wanted: options.wanted,
         things: Default::default(),
         voice_policy: None,
         scripts: None,
@@ -2379,6 +2444,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         Some(crate::names::REFUSED.into())
     } else if hub(&shared).peers.values().filter(|p| p.info.key != key).count() >= max_players {
         Some("the server is full".into())
+    } else if let Some(other) = builds.other_build(build) {
+        Some(other)
     } else if builds.refuse {
         warning.take()
     } else {
@@ -2442,8 +2509,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         if h.rules.blocks(&name) { return Err(crate::names::REFUSED.into()); }
         let claimed_key = key;
         let key = if proven {
-            let Hub { bans, whitelist, .. } = &mut *h;
-            whitelist.admit(bans, &claimed_key, &name, is_admin(&admins, &claimed_key, account.as_ref()))?;
+            let Hub {
+                bans, whitelist, ..
+            } = &mut *h;
+            // The account is known only where the pass was checked, as for admins.
+            let fluxer = account.as_ref().map(|a| a.id.as_str());
+            whitelist.admit(
+                bans,
+                &claimed_key,
+                fluxer,
+                &name,
+                is_admin(&admins, &claimed_key, account.as_ref()),
+            )?;
             claimed_key.clone()
         } else {
             h.bans.check(&claimed_key)?;
@@ -2466,9 +2543,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
+        let bits = welcome_bits(mod_v1, h.wanted);
         let mut welcome = ServerMsg::Welcome {
             id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
-            objects: Vec::new(), resources, street_session, things, mod_v1: crate::world::accepted(mod_v1), vehicle_looks: Some(true),
+            objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
+            same_build: builds.same.then_some(crate::BUILD),
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         // A Fluxer name is the account's, not a character name to claim.
@@ -2528,6 +2607,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             raw_pose:None,
             driver_hold:None,
             seat_parent: None,
+            wanted: None,
             passenger_at: None,
             driver_at: None,
             seat: crate::proto::NO_SEAT,
@@ -2546,7 +2626,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
             said: None,
-            mod_bits: crate::world::accepted(mod_v1).unwrap_or(0),
+            mod_bits: bits.unwrap_or(0),
             build,
             mod_view: 1,
             on_foot: false,
@@ -2653,6 +2733,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut vehicle_looks = Allowance::new(Some(Limit { burst: 24.0, every: Duration::from_millis(150) }));
     let mut actions = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(500) }));
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
+    let mut stars = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(250) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut deaths = Deaths::new();
     // Each resource asked for on this connection: the hash of it, how often.
@@ -2665,6 +2746,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         tokio::select! {
             msg = incoming.recv() => match msg.unwrap_or(Ok(None)) {
                 Ok(Some(msg)) => match msg {
+                    ClientMsg::Wanted { object, level } => {
+                        if stars.take() && level <= 6 {
+                            hub(&shared).report_wanted(id, session, object, level);
+                        }
+                    }
                     ClientMsg::Things { action } => {
                         if actions.take() { hub(&shared).thing_action(id, session, action); }
                     }
@@ -3022,6 +3108,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             peer.raw_pose=Some((raw,Instant::now()));
                             peer.last_state_seq=Some(state.seq);
                             peer.mobility.sample(state.time, state.flags);
+                            if peer.seat_parent != admitted || !peer.alive || state.flags & crate::proto::flags::IN_VEHICLE == 0 {
+                                peer.wanted = None;
+                            }
                             peer.seat_parent=admitted;
                             let driving=crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
                             peer.driver_at=(admitted.is_some() && state.seat == -1 && state.flags & driving == driving).then(Instant::now);
@@ -3129,6 +3218,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     Ok(())
 }
 
+/// The optional features this server takes up with a game that offered
+/// `offered`. Without wanted levels it leaves out SHARED_WANTED: the game
+/// then keeps the police away, as on a server from before them.
+fn welcome_bits(offered: Option<u32>, wanted: bool) -> Option<u32> {
+    let bits = crate::world::accepted(offered)?;
+    let bits = if wanted { bits } else { bits & !crate::world::SHARED_WANTED };
+    (bits != 0).then_some(bits)
+}
+
 fn join_zone(key: &str, held: Option<(&str, u32)>) -> u32 {
     match held {
         Some((owner, zone)) if owner == key => zone,
@@ -3169,6 +3267,19 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 }
 
 #[test]
+fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
+    use crate::world::{COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, offer};
+    let all = offer();
+    assert_eq!(welcome_bits(all, true), all);
+    assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
+    assert_eq!(welcome_bits(all, false), Some(COMPACT_POSE | COMPACT_STATE));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
+    assert_eq!(welcome_bits(None, true), None);
+    assert!(ServerOptions::default().wanted, "on by default");
+}
+
+#[test]
 fn build_policy_covers_missing_old_equal_newer_and_off() {
     let policy = BuildPolicy::default();
     assert!(!policy.refuse);
@@ -3179,10 +3290,25 @@ fn build_policy_covers_missing_old_equal_newer_and_off() {
     assert!(policy.notice(Some(crate::BUILD)).is_none());
     assert!(policy.notice(Some(crate::BUILD + 1)).is_none());
     assert!(BuildPolicy { min_build: old, ..policy }.notice(Some(old)).is_none());
-    let too_high = BuildPolicy { min_build: u32::MAX, refuse: true };
+    let too_high = BuildPolicy { min_build: u32::MAX, refuse: true, same: false };
     assert!(too_high.notice(Some(crate::BUILD + 1)).is_none());
-    let off = BuildPolicy { min_build: 0, refuse: true };
+    let off = BuildPolicy { min_build: 0, refuse: true, same: false };
     assert!(off.notice(None).is_none() && off.notice(Some(0)).is_none());
+    assert!(policy.other_build(Some(old)).is_none() && policy.other_build(None).is_none(), "any build, unless asked");
+}
+
+#[test]
+fn a_server_for_its_own_build_turns_every_other_away() {
+    let same = BuildPolicy { same: true, ..BuildPolicy::default() };
+    assert!(same.other_build(Some(crate::BUILD)).is_none());
+    for other in [Some(crate::BUILD - 1), Some(crate::BUILD + 1), None] {
+        let said = same.other_build(other).unwrap();
+        assert_eq!(crate::same_build::wanted(&said), Some(crate::BUILD), "{said}");
+    }
+    // One answer only: no second message about an old build.
+    assert!(same.notice(Some(crate::BUILD - 1)).is_none() && same.notice(None).is_none());
+    // A chosen minimum does not open it to other builds.
+    assert!(BuildPolicy { min_build: 0, ..same }.other_build(Some(crate::BUILD + 1)).is_some());
 }
 
 #[test]
@@ -3191,6 +3317,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
     let envelope = |objects| ServerMsg::Welcome {
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
+        same_build: None,
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
     let all: Vec<_> = (0..4992u32).map(|i| NetObject { auto_place: false,
