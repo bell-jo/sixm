@@ -2433,9 +2433,6 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
     })
 }
 
-#[cfg(test)]
-mod car_tests;
-
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
 /// `anim.stop([blend])` and `anim.playing()`: a clip on our own ped only, by
 /// its names. The others see it through the pose; which clips a server
@@ -2513,6 +2510,9 @@ fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
         prop,
     })
 }
+
+#[cfg(test)]
+mod car_tests;
 
 #[cfg(test)]
 mod input_tests {
