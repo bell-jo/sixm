@@ -3372,11 +3372,16 @@ mod input_tests {
         // past the hold on the strength of the calls alone.
         let mut longest_black = 0.0f64;
         let mut black_since = None;
+        let mut covered_frames = 0;
         for frame in 0..(60 * 60 * 3) {
             let now = f64::from(frame) / 60.0;
             clock.set(now);
             vm.load("tick", "frame()").unwrap();
-            if dark(&shared, now) >= 1.0 {
+            let alpha = dark(&shared, now);
+            if alpha > 0.0 {
+                covered_frames += 1;
+            }
+            if alpha >= 1.0 {
                 let since = *black_since.get_or_insert(now);
                 longest_black = longest_black.max(now - since);
             } else {
@@ -3385,6 +3390,7 @@ mod input_tests {
         }
         assert!(shared.borrow().fades.has("scene"));
         assert!(longest_black <= crate::ui::fade::HOLD + 0.1, "black for {longest_black} s on end");
+        assert!(covered_frames <= 62 * 60, "cover returned without a clear request");
         // And a script that asks for clear each frame keeps nothing.
         let clear = Rc::new(RefCell::new(Shared::default()));
         let (vm, _) = fader("scene", &clear, || true);
@@ -3414,7 +3420,7 @@ mod input_tests {
         assert_eq!(shown(&shared, 3.0), 1.0);
         let after = 3.0 + crate::ui::fade::HOLD + 2.0;
         assert_eq!(shown(&shared, after), 0.0, "after the 60 s lift");
-        assert!(shared.borrow().fades.is_empty());
+        assert!(shared.borrow().fades.has("scene"), "one entry remembers the automatic lift");
     }
 
     #[test]

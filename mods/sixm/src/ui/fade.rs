@@ -14,7 +14,8 @@ use sixm_egui::egui;
 
 /// The longest a fade takes, in milliseconds.
 pub const MAX_MS: f64 = 10_000.0;
-/// How long a fade stays at its target above 0 before it lifts by itself.
+/// Safety bound: a resource cannot keep its cover up by repeating or
+/// retargeting non-zero requests. After a lift it must ask for clear.
 pub const HOLD: f64 = 60.0;
 /// How long that lift takes.
 const LIFT: f64 = 1.0;
@@ -27,6 +28,7 @@ pub struct Fade {
     to: f32,
     start: f64,
     secs: f64,
+    lift_at: f64,
     /// The start of the resource this was asked in (see `Shared::start_epoch`).
     pub epoch: u64,
 }
@@ -36,23 +38,19 @@ impl Fade {
     /// Straight from `from` to `to` over the time asked for, then held, then
     /// (above 0 only) lifted once the hold is over.
     pub fn alpha(&self, now: f64) -> f32 {
-        let t = (now - self.start).max(0.0);
-        if t < self.secs {
-            return self.from + (self.to - self.from) * (t / self.secs) as f32;
-        }
-        let held = t - self.secs;
-        if held < HOLD || self.to == 0.0 {
-            self.to
+        let t = (now.min(self.lift_at) - self.start).max(0.0);
+        let at = if t < self.secs {
+            self.from + (self.to - self.from) * (t / self.secs) as f32
         } else {
-            self.to * (1.0 - ((held - HOLD) / LIFT).min(1.0) as f32)
-        }
+            self.to
+        };
+        at * (1.0 - ((now - self.lift_at) / LIFT).clamp(0.0, 1.0) as f32)
     }
 
     /// Whether this fade has nothing left to show: it ended clear, or it
     /// lifted after its hold.
     pub fn over(&self, now: f64) -> bool {
-        let t = now - self.start;
-        t >= self.secs && (self.to == 0.0 || t >= self.secs + HOLD + LIFT)
+        (self.to == 0.0 && now - self.start >= self.secs) || now >= self.lift_at + LIFT
     }
 }
 
@@ -67,7 +65,13 @@ impl Fades {
     /// for a request that has no effect. `to` is 0 to 1 and `ms` 0 to
     /// [`MAX_MS`]; the caller has checked them.
     pub fn ask(&mut self, owner: &str, to: f32, ms: f64, now: f64, epoch: u64) {
-        let seen = self.0.get(owner).copied().filter(|f| !f.over(now));
+        let previous = self.0.get(owner).copied();
+        // Keep one expired entry until clear: dropping it here or while
+        // drawing would make a repeated request start a new blackout.
+        if to > 0.0 && previous.is_some_and(|f| now >= f.lift_at && (f.to > 0.0 || !f.over(now))) {
+            return;
+        }
+        let seen = previous.filter(|f| !f.over(now));
         if seen.is_some_and(|f| f.to == to) {
             return;
         }
@@ -81,6 +85,7 @@ impl Fades {
             to,
             start: now,
             secs: ms / 1000.0,
+            lift_at: seen.map_or(now + ms / 1000.0 + HOLD, |f| f.lift_at),
             epoch,
         };
         self.0.insert(owner.to_owned(), fade);
@@ -104,10 +109,10 @@ impl Fades {
         self.0.clear();
     }
 
-    /// How dark the screen is now: the darkest of the fades. Those with
-    /// nothing left to show are dropped, so nothing builds up.
+    /// How dark the screen is now: the darkest of the fades. An expired
+    /// non-zero request keeps one entry until its owner asks for clear.
     pub fn alpha(&mut self, now: f64) -> f32 {
-        self.0.retain(|_, f| !f.over(now));
+        self.0.retain(|_, f| f.to != 0.0 || !f.over(now));
         self.0.values().map(|f| f.alpha(now)).fold(0.0, f32::max)
     }
 
@@ -210,8 +215,25 @@ mod tests {
         f.ask("a", 1.0, 1000.0, 0.0, 1);
         near(f.alpha(1.0 + HOLD - 0.01), 1.0);
         near(f.alpha(1.0 + HOLD + 0.5), 0.5);
-        near(f.alpha(1.0 + HOLD + LIFT), 0.0);
+        let after = 1.0 + HOLD + LIFT;
+        near(f.alpha(after), 0.0);
+        f.ask("a", 1.0, 0.0, after, 1);
+        near(f.alpha(after), 0.0);
+        f.ask("a", 0.0, 1000.0, after, 1);
         assert!(f.is_empty());
+        f.ask("a", 1.0, 0.0, after, 1);
+        near(f.alpha(after), 1.0);
+    }
+
+    #[test]
+    fn changing_the_target_cannot_delay_the_lift() {
+        let mut f = Fades::default();
+        f.ask("a", 1.0, 0.0, 0.0, 1);
+        for tick in 1..300 {
+            f.ask("a", if tick % 2 == 0 { 1.0 } else { 0.8 }, 0.0, f64::from(tick), 1);
+        }
+        near(f.alpha(300.0), 0.0);
+        assert_eq!(f.0.len(), 1);
     }
 
     #[test]
