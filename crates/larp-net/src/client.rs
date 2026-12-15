@@ -119,11 +119,18 @@ pub struct View {
     pub things: BTreeMap<u64,crate::proto::SmallThing>,
     /// What the connection is doing, in words.
     pub status: String,
+    /// The server's certificate fingerprint (hex SHA-256), once connected:
+    /// what tells one server from another, whatever address it was joined at.
+    pub server: Option<String>,
     pub street_session: Option<u64>,
     pub street_denied: Option<u32>,
     /// True when the server advertised full [`crate::VehicleLooks`] support in Welcome.
     pub vehicle_looks: bool,
+    /// The build this server lets in and no other, if it said so in Welcome.
+    pub same_build: Option<u32>,
     pub mod_bits:u32,
+    /// Shared car, other occupant, stars, receipt time. Expires on the client.
+    pub shared_wanted: Option<(u32, u32, u8, Instant)>,
     pub map_snapshot:crate::world::Mirror,
     pub id: Option<u32>,
     /// Everyone else, by id.
@@ -616,6 +623,13 @@ impl Client {
         let _ = self.cmd.send(Cmd::Radio(target, seq, radio));
     }
 
+    /// Only peers that negotiated this feature can decode the message.
+    pub fn report_wanted(&self, object: u32, level: u8) {
+        if level <= 6 && lock(&self.view).mod_bits & crate::world::SHARED_WANTED != 0 {
+            let _ = self.cmd.send(Cmd::Msg(ClientMsg::Wanted { object, level }));
+        }
+    }
+
     pub fn send_state(&self, state: PlayerState) {
         let _ = self.cmd.send(Cmd::State(state));
     }
@@ -843,11 +857,12 @@ async fn run(
     } else {
         tokio::task::spawn_blocking(move || crate::nearby::ask(&what)).await.ok().and_then(|f| {
             // Anyone on the network may answer: only the one asked for will do.
-            f.into_iter().find(|n| named.as_deref().is_none_or(|w| crate::meet::means(w, &n.listing.fingerprint)))
+            f.into_iter().find(|n| crate::nearby::may_join(named.as_deref(), n))
         })
     };
-    // Found by its code: the certificate it answers with is the one to have.
-    let near_pin = named.is_some().then(|| near.as_ref().map(|n| n.listing.fingerprint.clone())).flatten();
+    // The certificate it answered with is the one to have, also when only its
+    // address was given: what answered, not some other listener at its port.
+    let near_pin = near.as_ref().map(|n| n.listing.fingerprint.clone());
     let near = near.and_then(|n| n.join.parse::<SocketAddr>().ok());
     let mut conn = None;
     if let Some(near) = near
@@ -869,6 +884,7 @@ async fn run(
         }
     };
     let to = conn.remote_address();
+    lock(&view).server = tls::peer_fingerprint(&conn);
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
     write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer(), fluxer: None }).await?;
     let (nonce, required) = match read_msg::<ServerMsg>(&mut recv).await? {
@@ -892,9 +908,10 @@ async fn run(
         fluxer: pass.clone(),
     }).await?;
     let (id, players) = match crate::proto::read_msg_within::<ServerMsg>(&mut recv, crate::proto::MAX_WELCOME).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things, same_build }) => {
             let mut v = lock(&view);
             v.record_world(world, Instant::now());
+            v.same_build = same_build;
             v.things_enabled = offer_things && things == Some(true);
             v.street_session = street_session.filter(|_| street);
             v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0);
@@ -1060,6 +1077,13 @@ async fn run(
                     let _ = events.send(Event::World(world));
                 }
                 Some(ServerMsg::Impact { from, impact }) => { let _ = events.send(Event::Impact { from, impact }); }
+                Some(ServerMsg::Wanted { object, from, level }) => {
+                    let mut v = lock(&view);
+                    if v.mod_bits & crate::world::SHARED_WANTED != 0 && (1..=6).contains(&level)
+                        && v.id != Some(from) && v.players.contains_key(&from) && v.objects.contains_key(&object) {
+                        v.shared_wanted = Some((object, from, level, Instant::now()));
+                    }
+                }
                 Some(ServerMsg::Look { from, items, variants }) => {
                     let mut v = lock(&view);
                     if let Some(variants) = variants.and_then(|x| x.checked(&items)) {
@@ -1569,7 +1593,7 @@ mod old_server_tests {
                 looks: None,
             })
             .collect();
-        let welcome = ServerMsg::Welcome { id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None };
+        let welcome = ServerMsg::Welcome { id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None };
         let body = serde_json::to_vec(&welcome).unwrap();
         assert!(body.len() > crate::proto::MAX_MESSAGE && body.len() < crate::proto::MAX_WELCOME);
         rt.spawn(async move {
