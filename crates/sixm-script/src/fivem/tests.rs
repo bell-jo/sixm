@@ -72,6 +72,12 @@ fn vm(server: bool, info: &Info) -> (Vm, Said) {
         Ok(())
     })
     .unwrap();
+    let s = said.clone();
+    vm.function("__fivem", "others_except", move |lua, (except, name, args): (String, String, Variadic<Value>)| {
+        s.borrow_mut().push((format!("except {except} {name}"), to_json(lua, args)?));
+        Ok(())
+    })
+    .unwrap();
     vm.enable_fivem(info).unwrap();
     (vm, said)
 }
@@ -360,23 +366,25 @@ fn chat_suggestions_are_passed_on_and_taken_back_when_the_resource_stops() {
         TriggerEvent("chat:addSuggestion", "/gone", "x")
         TriggerEvent("chat:removeSuggestion", "/gone")
         TriggerEvent("chat:removeSuggestion", "/never-added")
-        -- Not names: neither passed on nor kept.
+        -- Unusable names still reach ordinary listeners, not chat.
         TriggerEvent("chat:addSuggestion", "")
         TriggerEvent("chat:addSuggestion", 5)
-        TriggerEvent("chat:addSuggestion", nil)
-        TriggerEvent("chat:addSuggestion", string.rep("x", 65))
+        TriggerEvent("chat:addSuggestion", string.rep("x", 49))
         "#,
     )
     .unwrap();
-    // Names are passed on as given (the chat box tidies them); the two
-    // spellings of one command are two entries here, and both come back.
+    // Ordinary events preserve the args, and the same canonical name
+    // counts once for stopping even if the script used two spellings.
     assert_eq!(suggested(&said, "chat:addSuggestion"), [json!("/heal"), json!("heal"), json!("/gone")]);
     assert_eq!(suggested(&said, "chat:removeSuggestion"), [json!("/gone"), json!("/never-added")]);
+    let invalid = said.borrow().iter()
+        .filter(|(n, _)| n == "except chat chat:addSuggestion").count();
+    assert_eq!(invalid, 3);
     said.borrow_mut().clear();
     assert!(vm.fire("resource_stopping", &[]).is_empty());
     let mut back = suggested(&said, "chat:removeSuggestion");
     back.sort_by_key(|n| n.as_str().unwrap().to_owned());
-    assert_eq!(back, [json!("/heal"), json!("heal")], "what was removed before is not removed again");
+    assert_eq!(back, [json!("heal")], "what was removed before is not removed again");
 }
 
 #[test]
@@ -395,6 +403,8 @@ fn a_resource_passes_on_no_more_than_256_chat_suggestions_at_a_time() {
     // 256 new ones, then each of the 256 again 50 times; none of the 44 over.
     assert_eq!(passed.len(), 256 + 50 * 256);
     assert!(!passed.contains(&json!("c257")));
+    assert!(said.borrow().iter().any(|(n, args)| n == "except chat chat:addSuggestion"
+        && args.first() == Some(&json!("c257"))));
     // Taking one back frees a place.
     vm.load_fivem("d.lua", r#"TriggerEvent("chat:removeSuggestion", "c1"); TriggerEvent("chat:addSuggestion", "c300", "x")"#).unwrap();
     assert_eq!(suggested(&said, "chat:addSuggestion").last(), Some(&json!("c300")));

@@ -393,9 +393,11 @@ local CHAT = { ["chat:addMessage"] = true, chatMessage = true }
 -- A resource has up to SUGGESTED_MOST at a time; past that its new ones are
 -- not passed on, as the chat box keeps no more than that either.
 local SUGGESTED_MOST = 256
+local suggestion_name = __chat_suggestion_name
 local suggested, suggested_count = {}, 0
 local function suggestion(name, a)
-    if raw_type(a) ~= "string" or #a == 0 or #a > 64 then return false end
+    a = suggestion_name(a)
+    if a == nil then return false end
     if name == "chat:removeSuggestion" then
         if suggested[a] then
             suggested[a] = nil
@@ -414,7 +416,13 @@ local function dispatch(name, ...)
     if CHAT[name] and not SIDE_SERVER then
         host.others("chat:add", chat_line(name, ...))
     elseif (name == "chat:addSuggestion" or name == "chat:removeSuggestion") and not SIDE_SERVER then
-        if suggestion(name, (...)) then host.others(name, cleaned(...)) end
+        if suggestion(name, (...)) then
+            host.others(name, cleaned(...))
+        else
+            -- The chat cap bounds only what chat consumes. The same
+            -- event is still delivered once to every other listener.
+            host.others_except("chat", name, cleaned(...))
+        end
     else
         host.others(name, cleaned(...))
     end

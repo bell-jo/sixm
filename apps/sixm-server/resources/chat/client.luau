@@ -190,7 +190,6 @@ end
 -- answer); the same suggestion again changes nothing, so calling every frame
 -- adds no work and no memory.
 local SUGGEST_MOST = 256 -- suggestions added this way, in all
-local SUGGEST_NAME = 48 -- bytes in a name
 local SUGGEST_HELP = 128 -- characters of help
 local SUGGEST_PARAMS = 16
 local SUGGEST_PARAM = 32 -- characters in a parameter's name
@@ -211,12 +210,7 @@ end
 
 -- The command's name as typed: no leading /, lower case; nil if it is not
 -- one word of printable text.
-local function suggestion_name(raw: any): string?
-	if type(raw) ~= "string" then return nil end
-	local name = string.lower((raw:gsub("^/", "")))
-	if name == "" or #name > SUGGEST_NAME or name:find("[%c%s]") or not utf8.len(name) then return nil end
-	return name
-end
+local suggestion_name = __chat_suggestion_name
 
 local function add_suggestion(raw: any, help: any, params: any)
 	local name = suggestion_name(raw)
