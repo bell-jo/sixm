@@ -22,6 +22,7 @@ struct Game {
     in_car: bool,
     dead: bool,
     down: bool,
+    faded_in: bool,
     /// Whether the speed of the ped can be read.
     speed_reads: bool,
     /// Every native asked of the host, and the ones that change the game.
@@ -35,6 +36,7 @@ impl Default for Game {
             in_car: false,
             dead: false,
             down: false,
+            faded_in: true,
             speed_reads: true,
             asked: vec![],
             changes: vec![],
@@ -58,6 +60,7 @@ extern "C" fn invoke(hash: u64, _args: *const u64, _count: u32, out: *mut u64) -
             n::IS_PED_IN_ANY_VEHICLE => out[0] = g.in_car.into(),
             n::IS_PED_DEAD_OR_DYING => out[0] = g.dead.into(),
             n::IS_PED_RAGDOLL => out[0] = g.down.into(),
+            n::IS_SCREEN_FADED_IN => out[0] = g.faded_in.into(),
             n::GET_ENTITY_VELOCITY => {
                 if !g.speed_reads {
                     return false;
@@ -256,6 +259,8 @@ fn each_refusal_gives_its_reason_and_changes_nothing() {
     // Already down.
     GAME.with_borrow_mut(|g| (g.in_car, g.down) = (false, true));
     assert_eq!(call(&vm, "ped.ragdoll(1000)"), refused("down"));
+    GAME.with_borrow_mut(|g| { g.down = false; g.faded_in = false; });
+    assert_eq!(call(&vm, "ped.ragdoll(1000)"), refused("loading"));
     assert!(changes().is_empty(), "a refused call changed the game");
 }
 

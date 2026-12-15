@@ -24,9 +24,9 @@ use crate::world;
 pub const MIN_MS: f64 = 250.0;
 pub const MAX_MS: f64 = 10_000.0;
 /// The most push a call may add, in metres a second, along all three axes
-/// together.
+/// together. A conservative safety ceiling, not a measured game limit.
 pub const PUSH_LIMIT: f64 = 40.0;
-/// How soon after a call that worked the next one may.
+/// How soon after a call that worked the next one may. Shared across resources.
 pub const GAP: Duration = Duration::from_millis(500);
 
 /// What a call asked for, once checked.
@@ -74,6 +74,8 @@ pub fn request(
 pub struct Facts {
     /// Free roam: online and not in the story.
     pub free: bool,
+    pub racing: bool,
+    pub faded_in: bool,
     pub dead: bool,
     /// A resource's `health.hold` keeps us down after a death.
     pub held: bool,
@@ -116,6 +118,12 @@ impl Gate {
         }
         if facts.down {
             return Err("down");
+        }
+        if facts.racing {
+            return Err("in race");
+        }
+        if !facts.faded_in {
+            return Err("loading");
         }
         Ok(())
     }
@@ -164,6 +172,8 @@ pub fn call(
         in_car: game::in_any_vehicle(m, ped).ok_or("no native")?,
         moving: crate::tp::pending(),
         down: world::is_ragdoll(m, ped),
+        racing: crate::race::current_lock().is_some(),
+        faded_in: world::screen_faded_in(m),
     };
     gate().check(&facts, now)?;
     // The speed we have, read before the fall starts as fights do. A push we
@@ -209,6 +219,7 @@ mod tests {
     fn free() -> Facts {
         Facts {
             free: true,
+            faded_in: true,
             ..Facts::default()
         }
     }
@@ -279,6 +290,8 @@ mod tests {
         assert_eq!(with(|f| f.in_car = true), Err("in car"));
         assert_eq!(with(|f| f.moving = true), Err("moving"));
         assert_eq!(with(|f| f.down = true), Err("down"));
+        assert_eq!(with(|f| f.racing = true), Err("in race"));
+        assert_eq!(with(|f| f.faded_in = false), Err("loading"));
     }
 
     #[test]
