@@ -40,6 +40,7 @@ struct Ask {
 struct Live {
     ask: Ask,
     until: Instant,
+    window: Duration,
     tried: Option<Instant>,
 }
 
@@ -82,13 +83,19 @@ impl Put {
     /// kept for the same car and seat changes nothing (not its time either);
     /// a new one from the same resource replaces it, keeping the time of the
     /// last try so that changing it never makes tries faster.
-    pub(crate) fn ask(
+    #[cfg(test)]
+    pub(crate) fn ask(&mut self, owner: &str, car: u32, seat: Option<i32>, race_has: bool, now: Instant) -> Result<(), &'static str> {
+        self.ask_for(owner, car, seat, race_has, now, TRY_FOR)
+    }
+
+    pub(crate) fn ask_for(
         &mut self,
         owner: &str,
         car: u32,
         seat: Option<i32>,
         race_has: bool,
         now: Instant,
+        window: Duration,
     ) -> Result<(), &'static str> {
         if race_has {
             return Err("a race has the player's seat");
@@ -106,7 +113,8 @@ impl Put {
                 car,
                 seat,
             };
-            live.until = now + TRY_FOR;
+            live.until = now + window;
+            live.window = window;
             return Ok(());
         }
         if self
@@ -122,7 +130,8 @@ impl Put {
                 car,
                 seat,
             },
-            until: now + TRY_FOR,
+            until: now + window,
+            window,
             tried: None,
         });
         Ok(())
@@ -185,8 +194,9 @@ impl Put {
                 Act::GaveUp("the car has no such seat")
             }
             _ if expired => {
+                let default = live.window == TRY_FOR;
                 self.end(now);
-                Act::GaveUp("it was not done within 20 s")
+                Act::GaveUp(if default { "it was not done within 20 s" } else { "the request timed out" })
             }
             Plan::Free(seat) => Act::Try(seat),
             Plan::NotYet | Plan::Taken => Act::Nothing,
@@ -195,7 +205,7 @@ impl Put {
 }
 
 /// Where in `car` the player `me` would sit, from who is in its seats.
-fn look(m: &Mod, me: Guid, car: Guid, want: Option<i32>) -> Plan {
+fn look(m: &Mod, me: Guid, car: Guid, want: Option<i32>, claim: u32, ours: bool) -> Plan {
     use crate::world::{passenger_seats, seat_occupant};
     let passengers = passenger_seats(m, car);
     if want.is_some_and(|seat| seat >= passengers) {
@@ -204,23 +214,36 @@ fn look(m: &Mod, me: Guid, car: Guid, want: Option<i32>) -> Plan {
     // With none asked for, the driver's seat is looked at too, only to know
     // the player is already in the car.
     let first = want.unwrap_or(-1);
-    let last = want.unwrap_or(passengers - 1);
+    let last = if want == Some(-1) && !ours { passengers - 1 } else { want.unwrap_or(passengers - 1) };
     let seats: Vec<(i32, Option<Option<Guid>>)> = (first..=last)
         .map(|s| (s, seat_occupant(m, car, s)))
         .collect();
-    plan_for(me, want, &seats)
+    plan_with_claims(me, want, &seats, claim, ours)
 }
 
 /// The plan from the seats looked at, each with who is in it (outer None:
 /// unreadable). The player in any of them is in place; else the first free
 /// one, which is never the driver's unless it was asked for by number.
+#[cfg(test)]
 fn plan_for(me: Guid, want: Option<i32>, seats: &[(i32, Option<Option<Guid>>)]) -> Plan {
-    if seats.iter().any(|(_, who)| *who == Some(Some(me))) {
+    plan_with_claims(me, want, seats, 0, true)
+}
+
+fn seat_bit(seat: i32) -> u32 {
+    if (-1..=LAST_SEAT).contains(&seat) { 1 << (seat + 1) } else { 0 }
+}
+
+fn plan_with_claims(me: Guid, want: Option<i32>, seats: &[(i32, Option<Option<Guid>>)], claimed: u32, ours: bool) -> Plan {
+    if seats.iter().any(|(seat, who)| want.is_none_or(|n| n == *seat) && *who == Some(Some(me))) {
         return Plan::InPlace;
     }
     if let Some((seat, _)) = seats
         .iter()
-        .find(|(seat, who)| *who == Some(None) && (want.is_some() || *seat >= 0))
+        .find(|(seat, who)| {
+            *who == Some(None) && want.map_or(*seat >= 0, |n| n == *seat)
+                && claimed & seat_bit(*seat) == 0
+                && (*seat >= 0 || ours || (claimed == 0 && seats.iter().all(|(_, occ)| *occ == Some(None))))
+        })
     {
         return Plan::Free(*seat);
     }
@@ -240,16 +263,24 @@ pub(crate) fn tick(m: &Mod, put: &mut Put, view: Option<&larp_net::View>, race_h
     let waits = crate::tp::seat_waits();
     let mut seen = None;
     let act = put.step(Instant::now(), race_has, waits, |car, want| {
-        let car = view
-            .and_then(|v| crate::objects::paint_vehicle(v, car))
-            .map(|(g, _)| g);
-        match (me, car) {
-            (Some(me), Some(car)) => {
-                seen = Some((me, car));
-                look(m, me, car, want)
+        let (Some(view), Some(me)) = (view, me) else { return Plan::NotYet };
+        let Some((veh, _)) = crate::objects::paint_vehicle(view, car) else { return Plan::NotYet };
+        use larp_net::flags;
+        let mut claims = 0;
+        for (&id, (state, at)) in &view.states {
+            if Some(id) != view.id && at.elapsed() <= Duration::from_secs(2)
+                && state.seat_parent == car && state.flags & flags::IN_VEHICLE != 0
+            {
+                let seat = if state.flags & flags::DRIVER != 0 { -1 } else { i32::from(state.seat) };
+                claims |= seat_bit(seat);
             }
-            _ => Plan::NotYet,
         }
+        if want == Some(-1) && crate::ride::is_remotely_driven(m, view, veh, Some(car)) {
+            claims |= seat_bit(-1);
+        }
+        let ours = view.objects.get(&car).is_some_and(|obj| Some(obj.owner) == view.id);
+        seen = Some((me, veh));
+        look(m, me, veh, want, claims, ours)
     });
     match act {
         Act::Nothing | Act::Placed => {}
@@ -286,6 +317,24 @@ mod tests {
             *reads += 1;
             plan
         })
+    }
+
+    #[test]
+    fn remote_claims_reserve_locally_empty_seats_and_prevent_stealing_the_wheel() {
+        let empty = [(-1, Some(None)), (0, Some(None)), (1, Some(None))];
+        assert_eq!(plan_with_claims(ME, Some(-1), &empty, seat_bit(-1), true), Plan::Taken);
+        assert_eq!(plan_with_claims(ME, Some(-1), &empty, seat_bit(0), false), Plan::Taken);
+        assert_eq!(plan_with_claims(ME, None, &empty, seat_bit(0), false), Plan::Free(1));
+        assert_eq!(plan_with_claims(ME, Some(-1), &empty, 0, false), Plan::Free(-1));
+    }
+
+    #[test]
+    fn a_custom_window_does_not_renew_on_a_repeat() {
+        let now = Instant::now();
+        let mut p = Put::default();
+        p.ask_for("a", 7, None, false, now, Duration::from_secs(2)).unwrap();
+        p.ask_for("a", 7, None, false, at(now, 1000), Duration::from_secs(60)).unwrap();
+        assert_eq!(p.step(at(now, 2000), false, false, |_, _| Plan::Taken), Act::GaveUp("the request timed out"));
     }
 
     #[test]

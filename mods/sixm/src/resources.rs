@@ -646,7 +646,7 @@ fn seat_api(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
     vm.function(
         "seat",
         "put",
-        move |_, (car, seat): (Option<u32>, Option<i32>)| {
+        move |_, (car, seat, seconds): (Option<u32>, Option<i32>, Option<f64>)| {
             let mut s = shared.borrow_mut();
             let Some(car) = car else {
                 s.seat.forget(&owner);
@@ -658,9 +658,13 @@ fn seat_api(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
                     crate::seat::LAST_SEAT
                 )));
             }
+            let seconds = seconds.unwrap_or(crate::seat::TRY_FOR.as_secs_f64());
+            if !(1.0..=60.0).contains(&seconds) {
+                return Err(mlua::Error::runtime("seat.put: retry window is 1 to 60 seconds"));
+            }
             let race_has = s.race_holds();
             let now = std::time::Instant::now();
-            Ok(match s.seat.ask(&owner, car, seat, race_has, now) {
+            Ok(match s.seat.ask_for(&owner, car, seat, race_has, now, std::time::Duration::from_secs_f64(seconds)) {
                 Ok(()) => (true, None),
                 Err(why) => (false, Some(why)),
             })
