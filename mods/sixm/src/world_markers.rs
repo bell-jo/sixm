@@ -852,6 +852,7 @@ pub(crate) mod tests {
         assert_eq!(m.alive(), LIVE_AT_MOST);
         // One of a resource's own, only a metre nearer than its farthest, does not churn.
         let made = g.made;
+        assert!(w.clear("a", IdRef::Num(31)), "a far one, never shown, makes room under the 32 limit");
         w.set("a", name("close"), spec(16.5)).unwrap();
         m.tick(&w, HERE, false, &mut g);
         assert_eq!(g.made, made);
