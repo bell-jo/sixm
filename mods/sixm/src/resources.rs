@@ -43,7 +43,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use larp_mod_api::{Band, Mod, Panel, Surface, Tone, game, vk};
+use larp_mod_api::{Band, Mod, Panel, Surface, Tone, Vector3, game, vk};
 use larp_net::{Bundle, Client, Event, ResourceRef, View};
 use mlua::{Lua, Table, Value, Variadic};
 use sixm_script::{Json, Limits, Vm, to_json, to_lua};
@@ -339,11 +339,12 @@ impl Shared {
     }
 
     /// What a resource whose start failed may still hold: a script can ask
-    /// for input or map marks before a later load fails, and with no running
-    /// VM stop() never releases them.
+    /// for input, map marks or the respawn hold before a later load fails,
+    /// and with no running VM stop() never releases them.
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
         self.map_marks.remove(owner);
+        crate::combat::release_hold(owner);
     }
 
     fn expire_pages(&mut self, generation: impl Fn(&str) -> Option<u64>) {
@@ -537,6 +538,88 @@ fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(
     })
 }
 
+/// The most `health.set` takes before the ped's own maximum caps it.
+const HEALTH_LIMIT: f64 = 100_000.0;
+/// The farthest from the origin on any axis `health.revive` takes a point.
+const REVIVE_RANGE: f64 = 100_000.0;
+
+/// `health.set`'s number as a whole health: finite, from 0 to the limit. A
+/// number above 0 is at least 1, so only 0 itself kills.
+fn health_amount(v: f64) -> Result<i32, String> {
+    if !v.is_finite() || !(0.0..=HEALTH_LIMIT).contains(&v) {
+        return Err(format!(
+            "health.set: health is a number from 0 to {HEALTH_LIMIT}"
+        ));
+    }
+    Ok(if v > 0.0 { (v.round() as i32).max(1) } else { 0 })
+}
+
+/// `health.revive`'s point: none, or all of x, y and z, finite and in range.
+fn revive_point(x: Option<f64>, y: Option<f64>, z: Option<f64>) -> Result<Option<Vector3>, String> {
+    let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+        return if x.is_none() && y.is_none() && z.is_none() {
+            Ok(None)
+        } else {
+            Err("health.revive: give x, y and z together, or none".into())
+        };
+    };
+    let in_range = |v: &f64| v.is_finite() && v.abs() <= REVIVE_RANGE;
+    if ![x, y, z].iter().all(in_range) {
+        return Err(format!(
+            "health.revive: x, y and z are numbers within {REVIVE_RANGE} of the origin"
+        ));
+    }
+    Ok(Some(Vector3::new(x as f32, y as f32, z as f32)))
+}
+
+/// `health.set(n)`, `health.revive(x?, y?, z?)` and `health.hold(on)`: the
+/// player's own health, from a script. `set` caps `n` at the ped's maximum
+/// and returns the health it reads back (0 kills); `revive` brings the
+/// player back from a death, where they lie or at a point, and returns
+/// whether it did; `hold(true)` keeps the player down after a death instead
+/// of the automatic respawn, for up to ten minutes. `set` and `revive`
+/// return false where the game would fight them (story mode, a race, or
+/// `revive` on a player who is alive); `hold` returns false with no player
+/// yet. A hold goes when the resource stops.
+fn health_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
+    let mm = m.clone();
+    vm.function("health", "set", move |_, n: f64| {
+        let n = health_amount(n).map_err(mlua::Error::runtime)?;
+        Ok(match crate::combat::set_health(&mm, n) {
+            Some(hp) => Value::Integer(hp.into()),
+            None => Value::Boolean(false),
+        })
+    })?;
+    let mm = m.clone();
+    vm.function(
+        "health",
+        "revive",
+        move |_, at: (Option<f64>, Option<f64>, Option<f64>)| {
+            let at = revive_point(at.0, at.1, at.2).map_err(mlua::Error::runtime)?;
+            Ok(crate::combat::revive(&mm, at))
+        },
+    )?;
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("health", "hold", move |_, on: bool| {
+        Ok(crate::combat::hold(&mm, &owner, on))
+    })
+}
+
+/// A resource's scripts end: `resource_stopping` runs first, then the clip
+/// they played on our ped goes, so nothing asked for while stopping is left.
+fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
+    let errors = vm.fire("resource_stopping", &[]);
+    crate::anim::release(name);
+    errors
+}
+
+/// A resource that never ran: what its scripts asked for while loading goes.
+fn drop_claims(shared: &RefCell<Shared>, name: &str) {
+    // input claims and map marks
+    shared.borrow_mut().release_failed_start(name);
+    crate::anim::release(name);
+}
+
 /// Only the failing handler's new claims are lost. Never undo a release.
 fn run_started(shared: &RefCell<Shared>, vm: &Vm) -> Vec<String> {
     let owner = vm.name();
@@ -579,7 +662,7 @@ type GroupSpot = (u8, [f32; 3]);
 /// Reads `5 1.5 -20 3.25` (`group_code` in larp-net).
 fn group_spot(code: &str) -> Option<GroupSpot> {
     let mut words = code.split(' ');
-    let slot = words.next()?.parse::<u8>().ok().filter(|s| *s < 64)?;
+    let slot = words.next()?.parse::<u8>().ok().filter(|s| *s < crate::tp::GROUP_SLOTS)?;
     let mut centre = [0f32; 3];
     for n in &mut centre { *n = words.next()?.parse::<f32>().ok().filter(|n| n.is_finite())?; }
     words.next().is_none().then_some((slot, centre))
@@ -1339,7 +1422,7 @@ impl Runtime {
             VOICE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
             VOICE_WIDEBAND.store(false, std::sync::atomic::Ordering::Release);
         }
-        for e in r.vm.fire("resource_stopping", &[]) {
+        for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
         let mut s = self.shared.borrow_mut();
@@ -1352,6 +1435,8 @@ impl Runtime {
         }
         // Its map marks go with it; the next tick takes them off the map.
         s.map_marks.remove(name);
+        // So does its hold on the respawn: the normal respawn comes.
+        crate::combat::release_hold(name);
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
             s.race_organizers.clear();
@@ -1479,10 +1564,9 @@ impl Runtime {
                 self.refresh_commands();
             }
             Err(e) => {
-                // A script can ask for input or map marks before a later
-                // load fails. No running VM means stop() will never release
-                // them.
-                self.shared.borrow_mut().release_failed_start(&name);
+                // A script can ask for input, map marks or animations before a
+                // later load fails. No running VM means stop() will never release them.
+                drop_claims(&self.shared, &name);
                 if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
                     crate::nui::unmount(&name);
                 }
@@ -2051,6 +2135,7 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
+        health_calls(vm, m)?;
 
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
         // notice (banner, big, tip, toast or card). True when this build has
@@ -2267,6 +2352,7 @@ impl Runtime {
             Ok(())
         })?;
         vm.function("skin", "current", move |_, ()| Ok(crate::skin::current().map(|model| format!("{model:016x}"))))?;
+        anim_api(vm)?;
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
@@ -2350,6 +2436,84 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
 #[cfg(test)]
 mod car_tests;
 
+/// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
+/// `anim.stop([blend])` and `anim.playing()`: a clip on our own ped only, by
+/// its names. The others see it through the pose; which clips a server
+/// allows is the server's to say.
+fn anim_api(vm: &Vm) -> Result<(), String> {
+    let owner = vm.name().to_owned();
+    vm.function(
+        "anim",
+        "play",
+        move |_, (dict, clip, opts): (String, String, Option<Table>)| {
+            let how = match opts {
+                Some(t) => anim_how(&t)?,
+                None => crate::anim::How::default(),
+            };
+            crate::anim::request(&owner, &dict, &clip, how).map_err(mlua::Error::runtime)?;
+            Ok(true)
+        },
+    )?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "stop", move |_, blend: Option<f32>| {
+        Ok(crate::anim::request_stop(&owner, blend.unwrap_or(1.)))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "playing", move |_, ()| {
+        Ok(crate::anim::playing_for(&owner))
+    })
+}
+
+/// `anim.play`'s options: `mode` "loop" (default) or "once", `duration` in
+/// whole ms, `cancel_on_move`.
+fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
+    let bad = |what: &str| mlua::Error::runtime(what.to_owned());
+    let once = match t.get::<Value>("mode")? {
+        Value::Nil => false,
+        Value::String(s) if s.to_str()? == "loop" => false,
+        Value::String(s) if s.to_str()? == "once" => true,
+        _ => return Err(bad("mode: \"loop\" or \"once\"")),
+    };
+    let duration = match t.get::<Value>("duration")? {
+        Value::Nil => None,
+        Value::Integer(ms) => Some(u32::try_from(ms).map_err(|_| bad("duration: 1 to 600000 ms"))?),
+        Value::Number(ms) if ms.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(&ms) => {
+            Some(ms as u32)
+        }
+        _ => return Err(bad("duration: whole ms, 1 to 600000")),
+    };
+    let cancel_on_move = match t.get::<Value>("cancel_on_move")? {
+        Value::Nil => false,
+        Value::Boolean(b) => b,
+        _ => return Err(bad("cancel_on_move: true or false")),
+    };
+    let prop = match t.get::<Value>("prop")? {
+        Value::Nil => None,
+        Value::Table(p) => {
+            let model: String = p
+                .get("model")
+                .map_err(|_| bad("prop.model: a 64-bit model as hex"))?;
+            let model = u64::from_str_radix(model.trim_start_matches("0x"), 16)
+                .map_err(|_| bad("prop.model: a 64-bit model as hex"))?;
+            let bone: i64 = p.get("bone").map_err(|_| bad("prop.bone: a bone number"))?;
+            let bone = u16::try_from(bone).map_err(|_| bad("prop.bone: 0 to 4095"))?;
+            Some(larp_net::proto::Prop {
+                model,
+                bone,
+                offset: None,
+                rotation: None,
+            })
+        }
+        _ => return Err(bad("prop: {model = hex, bone = number}")),
+    };
+    Ok(crate::anim::How {
+        duration,
+        once,
+        cancel_on_move,
+        prop,
+    })
+}
+
 #[cfg(test)]
 mod input_tests {
     #[test]
@@ -2429,10 +2593,10 @@ mod input_tests {
     }
 
     use super::{
-        Change, Json, Limits, Rc, RefCell, Shared, Vm, from_page, input_claims, map_marks,
-        run_started,
+        Change, HEALTH_LIMIT, Json, Limits, REVIVE_RANGE, Rc, RefCell, Shared, Vm, from_page,
+        health_amount, input_claims, map_marks, revive_point, run_started,
     };
-    use larp_mod_api::{Panel, Surface, Tone};
+    use larp_mod_api::{Panel, Surface, Tone, Vector3};
 
     #[test]
     fn newest_editor_owns_enter_even_when_read_last() {
@@ -2491,6 +2655,20 @@ mod input_tests {
     }
 
     #[test]
+    fn a_clip_asked_for_while_stopping_or_before_a_failed_start_goes() {
+        let _turn = crate::anim::OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (vm, shared) = editor();
+        super::anim_api(&vm).unwrap();
+        vm.load("handlers", r#"on("resource_stopping", function() anim.play("dict", "clip") end)"#).unwrap();
+        assert!(super::end_scripts(&vm, "editor").is_empty());
+        assert!(!crate::anim::playing_for("editor"), "asked while stopping, after the release");
+        vm.load("loading", r#"anim.play("dict", "clip")"#).unwrap();
+        assert!(crate::anim::playing_for("editor"));
+        super::drop_claims(&shared, "editor");
+        assert!(!crate::anim::playing_for("editor"), "a start that failed leaves no clip");
+    }
+
+    #[test]
     fn failed_start_rolls_back_before_the_next_sibling() {
         let (vm, shared) = editor();
         shared.borrow_mut().capture.insert("menu".into(), Default::default());
@@ -2535,6 +2713,156 @@ mod input_tests {
             left.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
             ["Stop"]
         );
+    }
+
+    #[test]
+    fn health_set_takes_whole_finite_numbers_in_range() {
+        assert_eq!(health_amount(0.0), Ok(0));
+        assert_eq!(health_amount(150.4), Ok(150));
+        // Only 0 kills: a small number above 0 is at least 1.
+        assert_eq!(health_amount(0.4), Ok(1));
+        assert_eq!(health_amount(f64::MIN_POSITIVE), Ok(1));
+        assert_eq!(health_amount(1.4), Ok(1));
+        assert_eq!(health_amount(HEALTH_LIMIT), Ok(100_000));
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.5];
+        for v in bad.into_iter().chain([HEALTH_LIMIT + 1.0, 1e300]) {
+            assert!(health_amount(v).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn health_revive_takes_a_whole_point_or_none() {
+        assert_eq!(revive_point(None, None, None), Ok(None));
+        assert_eq!(
+            revive_point(Some(1.0), Some(-2.5), Some(3.0)),
+            Ok(Some(Vector3::new(1.0, -2.5, 3.0)))
+        );
+        // Part of a point is a mistake, not a guess.
+        assert!(revive_point(Some(1.0), None, None).is_err());
+        assert!(revive_point(Some(1.0), Some(2.0), None).is_err());
+        assert!(revive_point(None, Some(2.0), Some(3.0)).is_err());
+        let bad = [f64::NAN, f64::INFINITY, REVIVE_RANGE + 1.0, -REVIVE_RANGE - 1.0];
+        for v in bad {
+            for at in [(v, 0.0, 0.0), (0.0, v, 0.0), (0.0, 0.0, v)] {
+                let point = revive_point(Some(at.0), Some(at.1), Some(at.2));
+                assert!(point.is_err(), "{at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_lets_go_of_its_respawn_hold() {
+        // Holds are one list for the whole client, so the names are this
+        // test's own: another test's resources cannot touch them.
+        let ped = larp_mod_api::Guid { low: 9, high: 1 };
+        let mut shared = Shared::default();
+        crate::combat::hold_for_test("health-test-taxi", ped);
+        crate::combat::hold_for_test("health-test-bus", ped);
+        assert!(crate::combat::holding("health-test-taxi"));
+        shared.release_failed_start("health-test-taxi");
+        assert!(!crate::combat::holding("health-test-taxi"));
+        // Another resource's hold stays.
+        assert!(crate::combat::holding("health-test-bus"));
+        crate::combat::release_hold("health-test-bus");
+        assert!(!crate::combat::holding("health-test-bus"));
+    }
+
+    /// A host that answers nothing: enough for `Runtime::stop`, which only
+    /// asks the game to take down what a resource showed.
+    mod bare_host {
+        use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION};
+        use std::ffi::{c_char, c_void};
+
+        extern "C" fn invoke(_: u64, _: *const u64, _: u32, _: *mut u64) -> bool {
+            false
+        }
+        extern "C" fn log(_: *const c_char, _: *const c_char) {}
+        extern "C" fn register(_: TickFn, _: *mut c_void) {}
+        extern "C" fn key(_: u32) -> bool {
+            false
+        }
+        extern "C" fn exists(_: u64) -> bool {
+            false
+        }
+        extern "C" fn ticks() -> u64 {
+            0
+        }
+        extern "C" fn command(_: *const c_char, _: CommandFn, _: *mut c_void) {}
+        extern "C" fn reply(_: *const c_char) {}
+        extern "C" fn panel(_: u32, _: u16, _: *const RawRow, _: u32) -> bool {
+            false
+        }
+        extern "C" fn hide(_: u32) {}
+        extern "C" fn notify(_: *const c_char, _: u32) {}
+        extern "C" fn toggle(_: bool) {}
+        extern "C" fn pad(_: *mut RawPad) -> bool {
+            false
+        }
+        extern "C" fn data() -> *const c_char {
+            c"".as_ptr()
+        }
+        extern "C" fn seconds() -> f64 {
+            0.0
+        }
+        extern "C" fn script(_: ScriptStartFn, _: *mut c_void) {}
+        extern "C" fn typed(_: *mut u32, _: u32) -> u32 {
+            0
+        }
+        pub static API: Api = Api {
+            size: std::mem::size_of::<Api>() as u32,
+            version: VERSION,
+            log,
+            on_tick: register,
+            invoke,
+            key_pressed: key,
+            key_down: key,
+            native_exists: exists,
+            tick_count: ticks,
+            on_command: command,
+            reply,
+            show_panel: panel,
+            hide_panel: hide,
+            notify,
+            capture_input: toggle,
+            pad,
+            pad_pressed: key,
+            data_dir: data,
+            on_unload: register,
+            seconds,
+            on_script_start: script,
+            bare_content: toggle,
+            want_text: toggle,
+            typed,
+        };
+    }
+
+    #[test]
+    fn stopping_a_resource_lets_go_of_its_respawn_hold() {
+        // Holds are one list for the whole client, so the names are this
+        // test's own: another test's resources cannot touch them.
+        let ped = larp_mod_api::Guid { low: 9, high: 2 };
+        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-hold-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        for name in ["health-stop-taxi", "health-stop-bus"] {
+            let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+            rt.running.insert(
+                name.into(),
+                Running {
+                    vm,
+                    hash: "same".into(),
+                },
+            );
+            crate::combat::hold_for_test(name, ped);
+        }
+        assert!(crate::combat::holding("health-stop-taxi"));
+        rt.stop(&m, "health-stop-taxi");
+        assert!(!rt.running.contains_key("health-stop-taxi"));
+        assert!(!crate::combat::holding("health-stop-taxi"));
+        // Another resource's hold stays.
+        assert!(crate::combat::holding("health-stop-bus"));
+        rt.stop(&m, "health-stop-bus");
+        assert!(!crate::combat::holding("health-stop-bus"));
     }
 
     #[test]
@@ -2851,7 +3179,8 @@ fn only_the_oldest_bundles_go_when_they_take_too_much() {
 #[test]
 fn a_group_spot_is_a_slot_and_a_centre() {
     assert_eq!(group_spot("5 1.5 -20 3.25"), Some((5, [1.5, -20.0, 3.25])));
-    for bad in ["", "5", "64 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
+    assert_eq!(group_spot("249 0 0 0"), Some((249, [0.; 3])));
+    for bad in ["", "5", "250 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
         assert_eq!(group_spot(bad), None, "{bad}");
     }
 }
