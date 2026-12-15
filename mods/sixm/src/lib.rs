@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use larp_mod_api::{Guid, Mod, Vector3, game};
 
 mod anim;
+mod car_lights;
 mod browse;
 mod combat;
 mod protection;
@@ -383,6 +384,7 @@ fn main(m: Mod) {
         low_fps::part(frame, "things", || things::tick(&ticker));
         timed(&ticker, "held", || held::tick(&ticker));
         timed(&ticker, "anim", || anim::tick_own(&ticker));
+        timed(&ticker, "car lights", || car_lights::tick(&ticker));
         timed(&ticker, "console", || console::tick(&ticker));
         low_fps::part(frame, "voice", || net::with_client_or_none(|c| voice::tick(&ticker, c)));
         // Once a frame of the game's, from what the network's tick picked.
