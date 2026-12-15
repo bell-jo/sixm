@@ -1,4 +1,9 @@
 -- Server-owned proximity policy; distances live in the manifest.
+-- Other resources put a player on a channel with emit("voice:join", id, channel)
+-- and take them off with emit("voice:leave", id, channel). `on` hears only the
+-- server's own scripts, never a player's client.
+on("voice:join", function(id, channel) voice.join(id, channel) end)
+on("voice:leave", function(id, channel) voice.leave(id, channel) end)
 local modes = {whisper = 0, normal = 1, shout = 2}
 register_command("voicerange", function(src, args)
     if src == 0 then return end
