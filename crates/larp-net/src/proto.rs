@@ -321,6 +321,9 @@ impl Impact {
 /// leaves or goes far from it, or to a player close to it who asks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetObject {
+    /// Relative request, not a real pose until the first owner publishes one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_place: bool,
     pub id: u32,
     pub owner: u32,
     pub kind: ObjectKind,
@@ -535,6 +538,7 @@ impl NetObject {
 
     pub(crate) fn assign_owner(&mut self, next: u32) {
         if self.owner != next {
+            self.auto_place = false;
             self.owner = next;
             self.owner_epoch = self.owner_epoch.wrapping_add(1);
             self.paint_epoch = self.paint_epoch.map(|v| v.wrapping_add(1).max(1));
@@ -658,6 +662,8 @@ pub struct ThingMotion { pub id:u64, pub rev:u64, pub seq:u32, pub pos:[f32;3] }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// SHARED_WANTED only. Our own stars in the shared vehicle we occupy.
+    Wanted { object: u32, level: u8 },
     Things { action: ThingAction },
     /// First thing sent: who this is (name, public key hex) and the version.
     Hello {
@@ -717,7 +723,9 @@ pub enum ClientMsg {
     Died { killer: Option<u32>, weapon: u64 },
     Respawned,
     /// Make a shared object here, ours.
-    Spawn { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32 },
+    Spawn { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_place: bool },
     /// Share an entity our game has already (an NPC of ours): it becomes a
     /// shared object, ours, whose [`NetObject::tag`] is `tag` (ours to
     /// pick, to know it when it comes back).
@@ -745,6 +753,8 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// SHARED_WANTED only. A higher level from another confirmed occupant.
+    Wanted { object: u32, from: u32, level: u8 },
     Thing { item: SmallThing },
     ThingGone { id: u64, rev: u64 },
     ModPage { page: crate::world::Page },
@@ -771,6 +781,10 @@ pub enum ServerMsg {
         // Never accept the earlier Hat/Bottle "things" flag as this schema.
         #[serde(rename="held_v2", default, skip_serializing_if="Option::is_none")]
         things: Option<bool>,
+        /// The server's build, when it lets in only games on that build
+        /// ([`crate::same_build`]). A game stays on it while it plays here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        same_build: Option<u32>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -2124,6 +2138,11 @@ mod vehicle_paint_tests {
         let mut object: NetObject = serde_json::from_str(old).unwrap();
         assert_eq!(object.paint_epoch, None);
         assert_eq!(object.paint, None);
+        let legacy = serde_json::to_string(&object).unwrap();
+        assert!(!legacy.contains("auto_place"));
+        assert!(!serde_json::from_str::<NetObject>(&legacy).unwrap().auto_place);
+        object.auto_place = true;
+        assert!(serde_json::from_str::<NetObject>(&serde_json::to_string(&object).unwrap()).unwrap().auto_place);
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!object.cache_paint(2, 0, 77, paint));
         object.paint_epoch = Some(1);
@@ -2133,6 +2152,16 @@ mod vehicle_paint_tests {
         struct LegacyObject { id: u32, owner: u32 }
         let legacy: LegacyObject = serde_json::from_value(data).unwrap();
         assert_eq!((legacy.id, legacy.owner), (8, 2));
+    }
+
+    #[test]
+    fn spawn_defaults_to_exact_coordinates_on_legacy_messages() {
+        let request = ClientMsg::Spawn { model: 42, pos: [0.; 3], heading: 0.,
+            kind: ObjectKind::Vehicle, auto_place: false };
+        let old = serde_json::to_string(&request).unwrap();
+        assert!(!old.contains("auto_place"));
+        assert!(matches!(serde_json::from_str::<ClientMsg>(&old).unwrap(),
+            ClientMsg::Spawn { auto_place: false, .. }));
     }
 
     #[test]
@@ -2150,7 +2179,7 @@ mod vehicle_paint_tests {
 
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
-        let mut o = NetObject { id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
+        let mut o = NetObject { auto_place: true, id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
             pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
@@ -2159,6 +2188,7 @@ mod vehicle_paint_tests {
         assert!(o.cache_paint(2, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 77, paint));
         o.assign_owner(3);
+        assert!(!o.auto_place);
         o.assign_owner(2);
         o.assign_owner(2);
         assert_eq!(o.paint, Some(paint));
@@ -2235,7 +2265,7 @@ mod vehicle_paint_tests {
             objects: vec![o.clone()],
             resources: Vec::new(),
             street_session: None,
-            vehicle_looks: Some(true), mod_v1: Some(1), things: None,
+            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None,
         };
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -2245,6 +2275,42 @@ mod vehicle_paint_tests {
         let legacy_msg: LegacyServerMsg =
             serde_json::from_value(serde_json::to_value(&new_welcome).unwrap()).unwrap();
         assert!(matches!(legacy_msg, LegacyServerMsg::Welcome { id: 1, objects } if objects.len() == 1));
+    }
+
+    /// A server's own-build rule is one more optional field of the welcome:
+    /// an older game reads the welcome without it, a newer game reads an older
+    /// server's welcome as "any build", and a server that has no such rule
+    /// sends the welcome byte for byte as before.
+    #[test]
+    fn the_servers_own_build_in_the_welcome_is_optional_both_ways() {
+        let welcome = |same_build| ServerMsg::Welcome {
+            id: 1,
+            players: Vec::new(),
+            world: World::default(),
+            objects: Vec::new(),
+            resources: Vec::new(),
+            street_session: None,
+            vehicle_looks: None,
+            mod_v1: None,
+            things: None,
+            same_build,
+        };
+        let plain = serde_json::to_string(&welcome(None)).unwrap();
+        assert!(!plain.contains("same_build"), "{plain}");
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&plain).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        // A server from before the rule.
+        let old = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true},"objects":[]}"#;
+        assert!(matches!(serde_json::from_str::<ServerMsg>(old).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        let strict = serde_json::to_string(&welcome(Some(193))).unwrap();
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&strict).unwrap(), ServerMsg::Welcome { same_build: Some(193), .. }));
+        // A game from before the rule: it knows none of the newer fields.
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Welcome { id: u32 },
+        }
+        let Before::Welcome { id } = serde_json::from_str(&strict).unwrap();
+        assert_eq!(id, 1);
     }
 
     #[test]
@@ -2265,7 +2331,7 @@ mod vehicle_paint_tests {
         assert_eq!(ordered[1], (VEHICLE_LOOKS_SLOT_LIVERY, 0xBBBB));
 
         // Parked vehicle: accepts looks, never populates legacy manual-only paint.
-        let mut parked = NetObject {
+        let mut parked = NetObject { auto_place: false,
             id: 12,
             owner: 2,
             kind: ObjectKind::Vehicle,
@@ -2318,7 +2384,7 @@ mod vehicle_paint_tests {
         assert_eq!(parked.cache_looks(3, VehicleLooks { version: 3, preset: 0x22, ..v2 }), LooksCacheResult::Updated);
 
         // Moving traffic driver Ped carries its vehicle's model in `looks.model`.
-        let mut npc = NetObject {
+        let mut npc = NetObject { auto_place: false,
             id: 20,
             owner: 4,
             kind: ObjectKind::Ped,

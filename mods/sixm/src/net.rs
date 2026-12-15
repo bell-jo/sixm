@@ -46,6 +46,8 @@ fn refusal_text(reason: &str) -> &str {
             "Build check failed. Update SixM and restart.",
         r if r.starts_with("protocol: refusing ") =>
             "Join data too large. Tell the host the sizes.",
+        r if larp_net::same_build::wanted(r).is_some() =>
+            "Server runs another SixM build. See the console.",
         _ => reason,
     }
 }
@@ -90,6 +92,8 @@ fn join_help_fits_the_browser_and_preserves_name_setup() {
         ("Your SixM (build 1) is older than build 2.", "Update"),
         ("Your SixM is older than build 2.", "Update"),
         ("protocol: refusing welcome: 10 bytes (limit 9)", "sizes"),
+        (larp_net::same_build::refusal(193, Some(195)).as_str(), "another SixM build"),
+        (larp_net::same_build::refusal(195, None).as_str(), "another SixM build"),
     ] {
         let hint = refusal_text(reason);
         assert!(hint.len() <= 50 && hint.contains(action), "{hint}");
@@ -196,6 +200,7 @@ struct Net {
     client: Option<Client>,
     story_notice: Option<Instant>,
     send_gate: crate::takeoff::SenderThrottle,
+    wanted: crate::wanted::Sharing,
     seq: u32,
     /// A path being recorded: the file, when it started, points so far.
     record: Option<(std::fs::File, Instant, u32, String)>,
@@ -214,6 +219,7 @@ static NET: Mutex<Net> = Mutex::new(Net {
     progress: JoinProgress::Quiet,
     story_notice: None,
     send_gate: crate::takeoff::SenderThrottle::new(SEND_EVERY),
+    wanted: crate::wanted::Sharing::new(),
     seq: 0,
     record: None,
     server: None,
@@ -353,6 +359,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         #[cfg(windows)]
         crate::rig::drive::session_end();
         n.client = Some(client);
+        CONNECTION.fetch_add(1, Ordering::Relaxed);
         n.story_notice = None;
     }
     let checked = if pin.is_some() { ", checking its certificate" } else { "" };
@@ -388,6 +395,14 @@ pub fn away(m: &Mod) {
     if let Some(c) = client {
         c.close_for_now();
     }
+}
+
+/// A reload for another reason than leaving a server (a change of build
+/// the server asked for): `server`, as `addr [pin]`, is joined by the next
+/// load ([`rejoin`]).
+pub fn rejoin_after_reload(m: &Mod, server: &str) {
+    let _ = std::fs::create_dir_all(m.data_dir());
+    let _ = std::fs::write(m.data_dir().join(REJOIN_FILE), server);
 }
 
 /// The server last joined, `addr [pin]`: joined again when the game starts.
@@ -650,6 +665,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    net().wanted.stop(m);
     crate::tp::disconnected(m);
     puppets::purge_streamed(m);
     objects::clear(m);
@@ -1038,7 +1054,7 @@ fn shared_objects_are_counted_not_logged_one_by_one() {
         since: None,
     };
     let object = |owner| {
-        Event::Object(larp_net::NetObject {
+        Event::Object(larp_net::NetObject { auto_place: false,
             id: 1,
             owner,
             kind: larp_net::ObjectKind::Vehicle,
@@ -1076,6 +1092,7 @@ pub fn tick(m: &Mod) {
     if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
     autojoin_tick(m);
     let mut n = net();
+    n.wanted.maintain(m, Instant::now());
     if n.client.is_none() { npcs::retry_restore(m); }
     let mut dropped = None;
     let mut progress = n.progress;
@@ -1090,8 +1107,9 @@ pub fn tick(m: &Mod) {
             client.emit("sixm:stats", vec![line.into()]);
         }
         if let Some(why) = crate::recorder::due() {
-            send_flight(m, client, why, crate::recorder::current(), "auto");
+            let _ = send_flight(m, why, crate::recorder::current(), "auto");
         }
+        send_flight_lines(client, view_now.id.is_some());
         let now = Instant::now();
         let mut objects_seen = OBJECTS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(line) = objects_seen.due(now) {
@@ -1136,7 +1154,7 @@ pub fn tick(m: &Mod) {
                 client.emit("sixm:mode", vec![story.into()]);
                 // Welcome can still contain free roam peers until the server moves us.
                 story_notice = story.then(Instant::now);
-                crate::stats::event(format!("ev=join build={} runner={}", crate::update::BUILD, crate::stats::runner()));
+                crate::stats::event(format!("ev=join build={} runner={} update={}", crate::update::BUILD, crate::stats::runner(), crate::update::health(m)));
                 for line in crate::ending::joined(client.farewell()) {
                     crate::stats::event(line);
                 }
@@ -1179,7 +1197,7 @@ pub fn tick(m: &Mod) {
                 // The server asks for a report (a player's /bug): theirs to send,
                 // but not with the player's reports off.
                 let id = args.first().and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string()))).unwrap_or_default();
-                send_flight(m, client, &format!("bug{id}"), crate::recorder::current(), "bug");
+                let _ = send_flight(m, &format!("bug{id}"), crate::recorder::current(), "bug");
             }
             resources::queue(&e);
             // Pings go every few seconds on their own: `players` shows them.
@@ -1195,12 +1213,23 @@ pub fn tick(m: &Mod) {
             }
             match &e {
                 Event::Refused(reason) => {
-                    let hint = refusal_text(reason);
-                    crate::menu::refused(hint);
-                    crate::ui::notify(&m, &format!("SixM: refused: {hint}"), 5000);
+                    // A server that lets in only its own build: SixM changes
+                    // to it and says so itself.
+                    let server = n.server.as_ref().map(|addr| match &n.pin {
+                        Some(pin) => format!("{addr} {pin}"),
+                        None => addr.clone(),
+                    });
+                    if let Some(hint) = crate::update::server::refused(m, reason, server) {
+                        crate::menu::refused(hint);
+                    } else {
+                        let hint = refusal_text(reason);
+                        crate::menu::refused(hint);
+                        crate::ui::notify(&m, &format!("SixM: refused: {hint}"), 5000);
+                    }
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Warn);
                 }
                 Event::Connected { .. } => {
+                    crate::update::server::joined(m, view_now.same_build);
                     crate::ui::notify(&m, &format!("sixm: {e}"), 3000);
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Good);
                 }
@@ -1393,6 +1422,7 @@ pub fn tick(m: &Mod) {
         // throttle and re-anchor the cadence from now.
         n.send_gate.mark_sent(Instant::now(), state, takeoff_bypass && !due);
     }
+    let n = &mut *n;
     let Some(client) = n.client.as_ref() else { return };
     // Mid-teleport the game has enough to load: nothing of others' is made.
     // Only the car that travels goes on being shared.
@@ -1412,7 +1442,7 @@ pub fn tick(m: &Mod) {
     let shared = objects::vehicles(&view);
     // Each part timed: a 7 s tick (2026-12-11) could not say which part.
     // Observe death, loss and respawn before draining any prior contact.
-    let body = view.id.and_then(|_| crate::timed(m, "net/combat", || combat::tick(m, client, &view)));
+    let body = view.id.and_then(|_| crate::timed(m, "net/combat", || combat::tick(m, client, &view, &mut n.wanted)));
     let mut aimed = None;
     let action = combat::action(m, client, body, &mut aimed);
     let (mut hits, throws) = crate::timed(m, "net/puppets", || puppets::fighting_tick(m, &view, local, &shared, action, firing, body.zip(aimed)));
@@ -1432,6 +1462,7 @@ pub fn tick(m: &Mod) {
         }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
+        n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
         // Bodies: each pose names its rig and goes only on a puppet of the
@@ -1467,6 +1498,13 @@ pub fn record(m: &Mod, what: &str) -> Result<String, String> {
 pub fn has_client() -> bool { net().client.is_some() }
 
 pub fn joined() -> bool { net().client.as_ref().is_some_and(Client::joined) }
+
+/// The server we are in, or joining or trying again ([`disconnect`] leaves
+/// it): its address, and the fingerprint its certificate is checked against.
+pub fn destination() -> Option<(String, Option<String>)> {
+    let n = net();
+    n.server.clone().map(|server| (server, n.pin.clone()))
+}
 
 // Same origin as outgoing player states. Never re-lock NET from the resource tick.
 pub(crate) fn sample_clock() -> u32 {
@@ -1516,39 +1554,199 @@ pub fn ping(which: &str) -> Result<String, String> {
     Ok(format!("pinged {ids:?}; `mod sixm players` shows the round trips"))
 }
 
-/// Sends the flight recorder's `lines` as one report (`sixm:flight`): its id,
-/// why, and each line numbered. A game sends at most one every 30 seconds.
-pub fn send_flight(m: &Mod, client: &larp_net::Client, why: &str, lines: Vec<String>, kind: &str) {
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    if lines.is_empty() {
-        return;
-    }
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
-            return;
+/// How far apart a report's lines go: ten a second. A server takes 60
+/// messages at once from a game and 20 a second after that. A report's 450
+/// lines sent at once left it the first 60 or so, and the player "you are
+/// sending too much: wait a moment" (2026-12-14: 19 s into a race, an
+/// automatic one).
+const FLIGHT_LINE_EVERY: Duration = Duration::from_millis(100);
+
+/// Which connection to a server this is: one more each time one is made.
+/// A report's lines are for the connection they were asked on.
+static CONNECTION: AtomicU32 = AtomicU32::new(0);
+
+/// Why a report was not taken.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum NoReport {
+    Empty,
+    /// One is still going.
+    Going,
+    /// The last was started less than 30 s ago.
+    TooSoon,
+}
+
+impl NoReport {
+    fn said(self) -> &'static str {
+        match self {
+            NoReport::Empty => "nothing recorded yet",
+            NoReport::Going => "a report is still on its way to the server: try again when it is through",
+            NoReport::TooSoon => "a game sends one report every 30 s: try again in a moment",
         }
-        *last = Some(Instant::now());
     }
+}
+
+/// A report on its way: its lines still to go (each with its id, why and
+/// number), the connection they are for, when the last line went, and
+/// when the last report was started.
+#[derive(Default)]
+struct FlightQueue {
+    connection: u32,
+    lines: std::collections::VecDeque<[String; 4]>,
+    line_sent: Option<Instant>,
+    started: Option<Instant>,
+}
+
+impl FlightQueue {
+    /// What is left of a report asked on another connection goes: a server
+    /// joined since never asked for it, and the player's number in it may
+    /// be someone else's there.
+    fn keep_to(&mut self, connection: u32) {
+        if self.connection != connection {
+            self.lines.clear();
+        }
+        if self.lines.is_empty() {
+            self.line_sent = None;
+        }
+        self.connection = connection;
+    }
+
+    /// Takes a report for `connection`: how many lines it has.
+    fn take(&mut self, connection: u32, now: Instant, id: &str, why: &str, lines: &[String]) -> Result<usize, NoReport> {
+        if lines.is_empty() {
+            return Err(NoReport::Empty);
+        }
+        self.keep_to(connection);
+        if !self.lines.is_empty() {
+            return Err(NoReport::Going);
+        }
+        if self.started.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(30)) {
+            return Err(NoReport::TooSoon);
+        }
+        self.started = Some(now);
+        self.lines.extend(lines.iter().enumerate().map(|(i, l)| [id.to_owned(), why.to_owned(), i.to_string(), l.clone()]));
+        Ok(lines.len())
+    }
+
+    /// The lines to send on `connection` at `now`.
+    fn due(&mut self, connection: u32, now: Instant) -> Vec<[String; 4]> {
+        self.keep_to(connection);
+        if self.lines.is_empty() {
+            return Vec::new();
+        }
+        let (due, at) = flight_lines_due(self.line_sent, now);
+        self.line_sent = Some(at);
+        let due = due.min(self.lines.len());
+        self.lines.drain(..due).collect()
+    }
+}
+
+static FLIGHT: std::sync::LazyLock<Mutex<FlightQueue>> = std::sync::LazyLock::new(Default::default);
+
+/// How many of a report's lines go at `now`, the last having gone at
+/// `last`, and when these count as gone: one each [`FLIGHT_LINE_EVERY`],
+/// at most three at once after a slow frame, none made up for a stall.
+fn flight_lines_due(last: Option<Instant>, now: Instant) -> (usize, Instant) {
+    let Some(last) = last else { return (1, now) };
+    let turns = (now.saturating_duration_since(last).as_millis() / FLIGHT_LINE_EVERY.as_millis()) as u32;
+    if turns > 3 { (3, now) } else { (turns as usize, last + FLIGHT_LINE_EVERY * turns) }
+}
+
+/// Sends the lines of a report that are due on this connection. One that
+/// was going on another connection (the server left, or joined again) is
+/// dropped, and so is one whose server we are not in yet.
+fn send_flight_lines(client: &larp_net::Client, joined: bool) {
+    let mut f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if !joined {
+        f.lines.clear();
+    }
+    for [id, why, n, line] in f.due(CONNECTION.load(Ordering::Relaxed), Instant::now()) {
+        client.emit("sixm:flight", vec![id.into(), why.into(), n.into(), line.into()]);
+    }
+}
+
+/// Sends the flight recorder's `lines` as one report (`sixm:flight`) on the
+/// connection there is now: its id, why, and each line numbered, ten lines
+/// a second. A game sends at most one every 30 seconds, and none while one
+/// is still going: how many lines were taken, or why none.
+pub fn send_flight(m: &Mod, why: &str, lines: Vec<String>, kind: &str) -> Result<usize, NoReport> {
     let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     let why: String = why.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
-    for (i, l) in lines.iter().enumerate() {
-        client.emit("sixm:flight", vec![id.clone().into(), format!("{kind}_{why}").into(), i.to_string().into(), l.clone().into()]);
+    let taken = FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+        .take(CONNECTION.load(Ordering::Relaxed), Instant::now(), &id, &format!("{kind}_{why}"), &lines)?;
+    m.log(&format!("recorder: sending {taken} lines over {} s ({kind} {why}); `mod sixm reports off` stops the automatic ones",
+        taken as u64 * FLIGHT_LINE_EVERY.as_millis() as u64 / 1000));
+    Ok(taken)
+}
+
+#[test]
+fn a_reports_lines_go_ten_a_second() {
+    let start = Instant::now();
+    assert_eq!(flight_lines_due(None, start), (1, start));
+    assert_eq!(flight_lines_due(Some(start), start + Duration::from_millis(16)), (0, start));
+    assert_eq!(flight_lines_due(Some(start), start + Duration::from_millis(116)), (1, start + FLIGHT_LINE_EVERY));
+    assert_eq!(flight_lines_due(Some(start), start + Duration::from_millis(250)), (2, start + FLIGHT_LINE_EVERY * 2));
+    // A stall is not made up for.
+    let late = start + Duration::from_secs(5);
+    assert_eq!(flight_lines_due(Some(start), late), (3, late));
+    // 450 lines at 60 frames a second: 45 s, never more than the server's 20 a second.
+    let (mut last, mut now, mut sent) = (None, start, 0);
+    while sent < 450 {
+        let (due, at) = flight_lines_due(last, now);
+        assert!(due <= 1);
+        (last, sent) = (Some(at), sent + due);
+        now += Duration::from_micros(16_667);
     }
-    m.log(&format!("recorder: sent {} lines ({kind} {why}); `mod sixm reports off` stops the automatic ones", lines.len()));
+    assert!((44..=46).contains(&(now - start).as_secs()), "{:?}", now - start);
+}
+
+#[test]
+fn a_reports_lines_stay_with_the_connection_they_were_asked_on() {
+    let lines: Vec<String> = (0..450).map(|i| format!("line {i}")).collect();
+    let start = Instant::now();
+    let mut q = FlightQueue::default();
+    assert_eq!(q.take(1, start, "a", "auto_x", &[]), Err(NoReport::Empty));
+    assert_eq!(q.take(1, start, "a", "auto_x", &lines), Ok(450));
+    // Ten a second, in order, each with its report's id and its number.
+    let mut sent = Vec::new();
+    for ms in (0..2000).step_by(16) {
+        sent.extend(q.due(1, start + Duration::from_millis(ms)));
+    }
+    assert_eq!(sent.len(), 20);
+    assert_eq!(sent[19], ["a".to_owned(), "auto_x".to_owned(), "19".to_owned(), "line 19".to_owned()]);
+    // While it goes no other is taken, and that is said, not "sending".
+    assert_eq!(q.take(1, start + Duration::from_secs(40), "b", "report_manual", &lines), Err(NoReport::Going));
+    assert_eq!(q.lines.len(), 430);
+    // Another server joined mid-report: the rest is dropped, none of it
+    // goes there, however long after.
+    assert!(q.due(2, start + Duration::from_secs(3)).is_empty());
+    assert!(q.lines.is_empty());
+    assert!(q.due(2, start + Duration::from_secs(60)).is_empty());
+    // Back on the first connection's number nothing comes back either.
+    assert!(q.due(1, start + Duration::from_secs(61)).is_empty());
+    // A report asked on the new connection is that connection's own: not
+    // within 30 s of the last, then whole and from its first line.
+    assert_eq!(q.take(2, start + Duration::from_secs(10), "c", "bug_1", &lines), Err(NoReport::TooSoon));
+    assert_eq!(q.take(2, start + Duration::from_secs(31), "c", "bug_1", &lines[..3]), Ok(3));
+    let first = q.due(2, start + Duration::from_secs(31));
+    assert_eq!(first, vec![["c".to_owned(), "bug_1".to_owned(), "0".to_owned(), "line 0".to_owned()]]);
+    // And one asked on a new connection while the old one's was going
+    // replaces what was left of that.
+    let mut q = FlightQueue::default();
+    assert_eq!(q.take(1, start, "a", "auto_x", &lines), Ok(450));
+    assert_eq!(q.take(2, start + Duration::from_secs(31), "d", "auto_y", &lines[..2]), Ok(2));
+    assert_eq!(q.due(2, start + Duration::from_secs(31)).len(), 1);
+    assert_eq!(q.due(2, start + Duration::from_secs(32)).len(), 1);
+    assert!(q.lines.is_empty());
+    // Each refusal has its own words.
+    assert_ne!(NoReport::Going.said(), NoReport::TooSoon.said());
 }
 
 /// `mod sixm report`: sends the flight recorder to the server now.
 pub fn report_now(m: &Mod) -> Result<String, String> {
     let n = net();
-    let Some(client) = n.client.as_ref().filter(|c| c.view().id.is_some()) else { return Err("not connected to a server".into()) };
-    let lines = crate::recorder::current();
-    if lines.is_empty() {
-        return Err("nothing recorded yet".into());
-    }
-    let count = lines.len();
-    send_flight(m, client, "manual", lines, "report");
-    Ok(format!("sent the last {count} lines of what this game saw to the server (game-world numbers only; a game sends one every 30 s)"))
+    if !n.client.as_ref().is_some_and(|c| c.view().id.is_some()) { return Err("not connected to a server".into()) }
+    let count = send_flight(m, "manual", crate::recorder::current(), "report").map_err(|no| no.said().to_owned())?;
+    Ok(format!("sending the last {count} lines of what this game saw to the server, ten a second (game-world numbers only; a game sends one report every 30 s, and none while one is going)"))
 }
 
 #[test]

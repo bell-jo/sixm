@@ -26,6 +26,10 @@
 //! - `store.get(key)`, `store.set(key, value)`: kept between runs.
 //! - `set_zone(id, n)`: moves a player to zone `n`, a separate copy of the
 //!   world (players and cars are seen only within one); `player(id).zone`;
+//! - `set_zone_ambient(n, on)`: whether the games in zone `n` share their
+//!   own people, traffic and parked cars with each other (they do until
+//!   told otherwise); off, a zone shows only what players and scripts put
+//!   there, as a race's track wants;
 //! - `world.get()`, `world.set_time("21:30")`, `world.set_minute_ms(ms)`,
 //!   `world.set_weather(name, instant)`: the time and weather, for everyone;
 //! - `commands()`: every resource's commands (`{name, help, restricted,
@@ -811,6 +815,12 @@ impl Host {
             let (h, admins, session) = (self.handle.clone(), self.admins.clone(), self.session.clone());
             let moves = std::rc::Rc::new(std::cell::RefCell::new(larp_net::server::Moves::default()));
             let (step, step_handle, step_admins) = (moves.clone(), h.clone(), admins.clone());
+            let (refuse, refuse_handle) = (moves.clone(), h.clone());
+            // A game's refusal of the move it was asked for (its own words).
+            vm.function("", "move_refused", move |_, (src, reason): (u32, String)| {
+                refuse.borrow_mut().refused(&refuse_handle, src, &reason);
+                Ok(())
+            })?;
             vm.function("", "step_move_group", move |_, enabled: bool| {
                 let roles = step_admins.read().unwrap_or_else(|e| e.into_inner());
                 Ok(step.borrow_mut().step_group(&step_handle, &roles, enabled))
@@ -866,6 +876,8 @@ impl Host {
         vm.function("", "remove_object", move |_, object: u32| Ok(h.remove_object(object)))?;
         let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
+        let h = self.handle.clone();
+        vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
         // The chat resource's admin tags, as `[admin_tag]` sets them.
