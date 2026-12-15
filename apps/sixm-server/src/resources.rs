@@ -238,7 +238,7 @@ struct Running {
     db: crate::database::Session,
     lease: registry::Lease,
     _cars: Cars,
-    vm: Vm,
+    vm: std::rc::Rc<Vm>,
     manifest: Manifest,
     has_client: bool,
 }
@@ -256,6 +256,8 @@ struct Host {
     projection: projection::Projection,
     places: places::Sampler,
     running: BTreeMap<String, Running>,
+    /// The running resources, for `call` between them.
+    calls: sixm_script::Calls,
     later: std::rc::Rc<std::cell::RefCell<Vec<Later>>>,
     /// Every resource's commands, kept for `commands()`, with the resource
     /// each is from.
@@ -377,6 +379,7 @@ impl Host {
             projection: Default::default(),
             places: Default::default(),
             running: BTreeMap::new(),
+            calls: Default::default(),
             later: Default::default(),
             commands: Default::default(),
         }
@@ -662,6 +665,8 @@ impl Host {
         match self.running.remove(name) {
             Some(r) => {
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
+                // Not called from here on, not even by its own stopping.
+                self.calls.withdraw(name);
                 r.lease.seal();
                 r.vm.fire("resource_stopping", &[]);
                 r.db.stop();
@@ -694,6 +699,7 @@ impl Host {
             let bundle = client_bundle(name, &dir, &manifest, fx.as_ref())?;
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
+            vm.join(&self.calls);
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
             self.api(&vm, cars.1.clone())?;
@@ -739,7 +745,7 @@ impl Host {
             Ok(Running {
                 db,
                 lease,
-                vm,
+                vm: std::rc::Rc::new(vm),
                 manifest,
                 has_client,
                 _cars: cars,
@@ -750,6 +756,7 @@ impl Host {
                 let again = self.running.contains_key(name);
                 let had_client = self.running.get(name).is_some_and(|o| o.has_client);
                 if let Some(old) = self.running.remove(name) {
+                    self.calls.withdraw(name);
                     old.lease.seal();
                     old.vm.fire("resource_stopping", &[]);
                     old.db.stop();
@@ -766,6 +773,8 @@ impl Host {
                 );
                 r.db.activate();
                 self.running.insert(name.to_owned(), r);
+                // Only now: a resource that failed to start was never callable.
+                self.calls.publish(&self.running[name].vm);
                 self.refresh_commands();
                 let r = &self.running[name];
                 // Players already in, for a resource that greets them.
