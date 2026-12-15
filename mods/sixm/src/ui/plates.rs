@@ -48,6 +48,7 @@ pub struct Plate {
     /// A script's label: `name` is its text, and there is no number, bars
     /// or voice.
     pub label: bool,
+    pub label_colour: Option<[u8; 3]>,
 }
 
 /// An admin's tag, as the server's chat gives it: "[Admin]" in red.
@@ -133,6 +134,7 @@ struct Look {
     voice: Voice,
     tag: Option<Tag>,
     label: bool,
+    label_colour: Option<[u8; 3]>,
 }
 
 impl Look {
@@ -144,6 +146,7 @@ impl Look {
             voice: p.voice,
             tag: p.tag.clone(),
             label: p.label,
+            label_colour: p.label_colour,
         }
     }
     fn scale(&self) -> f32 {
@@ -384,7 +387,7 @@ fn shapes(
         egui::Align2::LEFT_CENTER,
         look.name.clone(),
         FontId::proportional(NAME * s),
-        Color32::from_gray(240),
+        look.label_colour.map_or(Color32::from_gray(240), |[r, g, b]| Color32::from_rgb(r, g, b)),
     ));
     // The voice icon after the name, drawn on a 24-unit square.
     let icon = Rect::from_min_size(
@@ -872,6 +875,7 @@ mod tests {
             voice: Voice::Quiet,
             tag: None,
             label: false,
+            label_colour: None,
         }
     }
 

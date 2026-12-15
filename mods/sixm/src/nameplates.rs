@@ -741,6 +741,7 @@ pub(crate) fn draw(m: &Mod) {
                 voice: voice_of(id),
                 tag: tag_of(id, name),
                 label: false,
+                label_colour: None,
             }
         })
         // The names come first: a label never covers one.
@@ -751,13 +752,14 @@ pub(crate) fn draw(m: &Mod) {
                 y: l.y,
                 name: l.text.clone(),
                 id: 0,
-                scale,
+                scale: (scale * l.style.size).clamp(0.5, 1.5),
                 opacity,
                 health: None,
                 armour: None,
                 voice: crate::ui::plates::Voice::Quiet,
                 tag: None,
                 label: true,
+                label_colour: l.style.colour,
             }
         }))
         .collect();
@@ -790,6 +792,7 @@ struct LabelTag {
     y: f32,
     text: String,
     range: f32,
+    style: crate::labels::Style,
 }
 
 /// The nearest labels (`label.set`) near `here` that the screen shows, at
@@ -807,13 +810,14 @@ fn label_tags(m: &Mod, here: Vector3, calls: &mut u64) -> Vec<LabelTag> {
         }
         *calls += 1;
         let [x, y, z] = near.at;
-        if let Some((x, y)) = on_screen(m, Vector3::new(x, y, z)) {
+        if let Some((x, y)) = on_screen(m, Vector3::new(x, y, z + near.style.height)) {
             out.push(LabelTag {
                 distance: near.distance,
                 x,
                 y,
                 text,
                 range: near.range,
+                style: near.style,
             });
         }
     }
@@ -878,6 +882,7 @@ struct Chosen {
     badge: String,
     plate: Plate,
     opacity: f32,
+    colour: Option<[u8; 3]>,
 }
 
 /// The plates the fallback draws from what the screen shows, all from the
@@ -917,6 +922,7 @@ fn choose(
             badge,
             plate,
             opacity,
+            colour: None,
         });
         if chosen.len() == MAX_FALLBACK {
             break;
@@ -929,7 +935,7 @@ fn choose(
         }
         let (scale, opacity) = crate::labels::look(l.distance, l.range);
         let fit = fit_plate(&text, None, "", rects_left, &placed, |label| {
-            Plate::new(label, "", l.x, l.y, aspect, scale)
+            Plate::new(label, "", l.x, l.y, aspect, (scale * l.style.size).clamp(0.5, 1.5))
         });
         let Some((label, plate, needed)) = fit else {
             continue;
@@ -941,6 +947,7 @@ fn choose(
             badge: String::new(),
             plate,
             opacity,
+            colour: l.style.colour,
         });
     }
     chosen
@@ -958,6 +965,10 @@ fn fallback(m: &Mod, tags: &[(f32, u32, f32, f32, &str)], labels: &[LabelTag], r
         crate::low_fps::span("plate_fallback", || {
             c.plate.draw(&c.label, &c.badge, |x, y, w, h, ink| {
                 if available {
+                    let ink = match (ink, c.colour) {
+                        (Ink::Text, Some(colour)) => Ink::Tag(colour),
+                        (ink, _) => ink,
+                    };
                     let [r, g, b, a] = color(ink, c.opacity);
                     available =
                         script::draw::draw_rect_rt(m, -1, x, y, w, h, 0.0, r, g, b, a).is_some();
@@ -1680,6 +1691,7 @@ mod tests {
             y,
             text: text.to_owned(),
             range: 10.0,
+            style: crate::labels::Style::default(),
         }
     }
 

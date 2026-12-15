@@ -592,8 +592,24 @@ fn label_calls(vm: &Vm) -> Result<(), String> {
         let text: mlua::String = spec.get("text")?;
         let text = text.to_str()?;
         let range: Option<f32> = spec.get("range")?;
+        let colour = spec.get::<Option<Table>>("colour")?.or(spec.get::<Option<Table>>("color")?);
+        let colour = colour.map(|c| -> mlua::Result<[u8; 3]> {
+            let read = |i| {
+                let n = c.get::<f32>(i)?;
+                if !(0.0..=255.0).contains(&n) {
+                    return Err(mlua::Error::runtime("label.set: colour components are 0 to 255"));
+                }
+                Ok(n.round() as u8)
+            };
+            Ok([read(1)?, read(2)?, read(3)?])
+        }).transpose()?;
+        let style = crate::labels::Style {
+            colour,
+            size: spec.get::<Option<f32>>("size")?.unwrap_or(1.0),
+            height: spec.get::<Option<f32>>("height")?.unwrap_or(0.0),
+        };
         label_id(&id, |id| {
-            crate::labels::set(&owner, id, at, &text, range).map_err(mlua::Error::runtime)
+            crate::labels::set(&owner, id, at, &text, range, style).map_err(mlua::Error::runtime)
         })
     })?;
     let owner = vm.name().to_owned();
@@ -3296,7 +3312,8 @@ mod input_tests {
             r#"
             label.set("door", {x=1, y=2, z=3, text="Open"})
             label.set("door", {x=1, y=2, z=3, text="Open"})
-            label.set(7, {x=1, y=2, z=3, text="Seven", range=500})
+            assert(not pcall(label.set, 7, {x=1, y=2, z=3, text="Seven", range=500}))
+            label.set(7, {x=1, y=2, z=3, text="Seven", range=50, color={0, 100, 255}, size=1.5, height=2})
             label.set(8.0, {x=1, y=2, z=3, text="Eight"})
             assert(label.clear("nothing") == false)
             "#,

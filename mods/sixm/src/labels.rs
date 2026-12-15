@@ -19,7 +19,7 @@ pub(crate) const MAX_ALL: usize = 128;
 pub(crate) const MAX_CHARS: usize = 64;
 /// How far away a label shows when its resource gives no range, in metres.
 pub(crate) const DEFAULT_RANGE: f32 = 10.0;
-/// The farthest any label shows, in metres: a larger range is this.
+/// The farthest any label shows, in metres: larger ranges are refused.
 pub(crate) const MAX_RANGE: f32 = 50.0;
 /// The most labels drawn in a frame: the nearest that are on the screen.
 pub(crate) const MAX_SHOWN: usize = 6;
@@ -62,11 +62,25 @@ impl IdRef<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Style {
+    pub colour: Option<[u8; 3]>,
+    pub size: f32,
+    pub height: f32,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self { colour: None, size: 1.0, height: 0.0 }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Label {
     at: [f32; 3],
     text: String,
     range: f32,
+    style: Style,
 }
 
 /// What every resource asked to have drawn.
@@ -83,6 +97,7 @@ pub(crate) struct Near {
     pub at: [f32; 3],
     pub text: String,
     pub range: f32,
+    pub style: Style,
 }
 
 impl Labels {
@@ -90,13 +105,19 @@ impl Labels {
     /// all where that label already has these values: no allocation, so a
     /// script can call it every frame. `range` is in metres, at most
     /// [`MAX_RANGE`].
-    pub(crate) fn set(
+    #[cfg(test)]
+    pub(crate) fn set(&mut self, resource: &str, id: IdRef, at: [f32; 3], text: &str, range: f32) -> Result<(), String> {
+        self.set_styled(resource, id, at, text, range, Style::default())
+    }
+
+    fn set_styled(
         &mut self,
         resource: &str,
         id: IdRef,
         at: [f32; 3],
         text: &str,
         range: f32,
+        style: Style,
     ) -> Result<(), String> {
         if matches!(id, IdRef::Text(t) if t.is_empty() || t.len() > MAX_ID_BYTES) {
             return Err(format!(
@@ -106,21 +127,24 @@ impl Labels {
         if !at.iter().all(|c| c.is_finite() && c.abs() < REACH) {
             return Err("label.set: x, y and z are finite numbers below 100000".to_owned());
         }
-        if !range.is_finite() || range <= 0.0 {
-            return Err("label.set: range is a number of metres above 0".to_owned());
+        if !range.is_finite() || range <= 0.0 || range > MAX_RANGE {
+            return Err("label.set: range is a number of metres above 0 and at most 50".to_owned());
+        }
+        if !(0.75..=1.5).contains(&style.size) || !(-10.0..=10.0).contains(&style.height) {
+            return Err("label.set: size must be 0.75 to 1.5 and height -10 to 10 metres".to_owned());
         }
         if text.trim().is_empty() || text.chars().count() > MAX_CHARS {
             return Err(format!("label.set: text is 1 to {MAX_CHARS} characters"));
         }
-        let range = range.min(MAX_RANGE);
         let mine = self.by_resource.get_mut(resource);
         if let Some(mine) = mine {
             if let Some((_, old)) = mine.iter_mut().find(|(i, _)| id.is(i)) {
-                if old.at != at || old.range != range || old.text != text {
+                if old.at != at || old.range != range || old.text != text || old.style != style {
                     *old = Label {
                         at,
                         text: text.to_owned(),
                         range,
+                        style,
                     };
                 }
                 return Ok(());
@@ -138,6 +162,7 @@ impl Labels {
             at,
             text: text.to_owned(),
             range,
+            style,
         };
         match self.by_resource.get_mut(resource) {
             Some(mine) => mine.push((id.own(), label)),
@@ -209,14 +234,23 @@ impl Labels {
                 .then_with(|| a.1.cmp(b.1))
                 .then_with(|| a.2.cmp(b.2))
         });
-        within.truncate(MAX_LOOKED);
-        within
-            .into_iter()
-            .map(|(distance, _, _, l)| Near {
+        // Offer each resource's nearest candidate before any resource's
+        // second one. The game projection and rectangle work stay bounded.
+        let mut counts = BTreeMap::<&str, usize>::new();
+        let mut ranked: Vec<_> = within.into_iter().map(|(d, owner, _, l)| {
+            let count = counts.entry(owner).or_default();
+            let rank = *count;
+            *count += 1;
+            (rank, d, l)
+        }).collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        ranked.into_iter().take(MAX_LOOKED)
+            .map(|(_, distance, l)| Near {
                 distance,
                 at: l.at,
                 text: l.text.clone(),
                 range: l.range,
+                style: l.style,
             })
             .collect()
     }
@@ -245,8 +279,9 @@ pub(crate) fn set(
     at: [f32; 3],
     text: &str,
     range: Option<f32>,
+    style: Style,
 ) -> Result<(), String> {
-    held().set(resource, id, at, text, range.unwrap_or(DEFAULT_RANGE))
+    held().set_styled(resource, id, at, text, range.unwrap_or(DEFAULT_RANGE), style)
 }
 
 /// Takes the label away. Whether there was one.
@@ -403,15 +438,29 @@ mod tests {
     }
 
     #[test]
-    fn a_range_is_capped_at_50_metres() {
+    fn a_range_over_50_metres_is_refused_without_replacing_the_label() {
         let mut l = Labels::default();
-        l.set("a", IdRef::Number(1), at(0.0), "Far", 500.0).unwrap();
+        l.set("a", IdRef::Number(1), at(0.0), "Far", 50.0).unwrap();
+        assert!(l.set("a", IdRef::Number(1), at(0.0), "Wrong", 50.1).is_err());
         assert_eq!(l.nearest(at(49.0)).len(), 1);
         assert_eq!(l.nearest(at(51.0)).len(), 0);
         assert_eq!(l.nearest(at(49.0))[0].range, MAX_RANGE);
-        // A range past the cap with the cap's own is the same values.
-        l.set("a", IdRef::Number(1), at(0.0), "Far", 50.0).unwrap();
+        assert_eq!(l.nearest(at(49.0))[0].text, "Far");
         assert_eq!(l.len(), 1);
+    }
+
+    #[test]
+    fn a_near_resource_does_not_take_all_candidates() {
+        let mut l = Labels::default();
+        for n in 0..MAX_PER_RESOURCE as i64 {
+            l.set("a", IdRef::Number(n), at(1.0), "Busy", 50.0).unwrap();
+        }
+        let style = Style { colour: Some([0, 128, 255]), size: 1.5, height: 1.0 };
+        l.set_styled("b", IdRef::Number(0), at(10.0), "Other", 50.0, style).unwrap();
+        let offered = l.nearest(at(0.0));
+        assert_eq!(offered[1].text, "Other");
+        assert_eq!(offered[1].style, style);
+        assert_eq!(offered.len(), MAX_LOOKED);
     }
 
     #[test]
@@ -442,7 +491,7 @@ mod tests {
         l.set("a", IdRef::Text("z"), at(-3.0), "az", 10.0).unwrap();
         l.set("a", IdRef::Number(2), at(3.0), "a2", 10.0).unwrap();
         let t: Vec<String> = l.nearest(at(0.0)).into_iter().map(|n| n.text).collect();
-        assert_eq!(t, ["a2", "az", "b1"]);
+        assert_eq!(t, ["a2", "b1", "az"]);
     }
 
     #[test]
