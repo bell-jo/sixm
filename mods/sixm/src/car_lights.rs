@@ -41,6 +41,7 @@ const READ_TTL: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lights {
     pub headlights: Option<bool>,
+    pub high_beams: Option<bool>,
     pub indicators: Option<IndicatorMode>,
     /// The emergency light pattern, 0 to 5; 0 is off.
     pub siren: Option<u8>,
@@ -80,6 +81,7 @@ fn drop_of<T>(slot: &mut Slot<T>, owner: &str) {
 #[derive(Default)]
 struct Holds {
     headlights: Slot<bool>,
+    high_beams: Slot<bool>,
     indicators: Slot<IndicatorMode>,
     siren: Slot<u8>,
     engine: Slot<bool>,
@@ -89,6 +91,7 @@ impl Holds {
     /// `owner` asks for these lights: the parts it leaves out go back.
     fn lights(&mut self, owner: &str, want: Lights) {
         take(&mut self.headlights, owner, want.headlights);
+        take(&mut self.high_beams, owner, want.high_beams);
         take(&mut self.indicators, owner, want.indicators);
         take(&mut self.siren, owner, want.siren);
     }
@@ -99,6 +102,7 @@ impl Holds {
 
     fn release(&mut self, owner: &str) {
         drop_of(&mut self.headlights, owner);
+        drop_of(&mut self.high_beams, owner);
         drop_of(&mut self.indicators, owner);
         drop_of(&mut self.siren, owner);
         drop_of(&mut self.engine, owner);
@@ -108,6 +112,7 @@ impl Holds {
         Wanted {
             lights: Lights {
                 headlights: self.headlights.as_ref().map(|s| s.1),
+                high_beams: self.high_beams.as_ref().map(|s| s.1),
                 indicators: self.indicators.as_ref().map(|s| s.1),
                 siren: self.siren.as_ref().map(|s| s.1),
             },
@@ -125,6 +130,9 @@ fn allowed(driving: Option<Guid>, racing: bool) -> bool {
 trait Car {
     fn headlights(&self, veh: Guid, on: bool);
     fn release_headlights(&self, veh: Guid);
+    fn high_beams(&self, veh: Guid, on: bool) -> bool;
+    fn high_live(&self, veh: Guid) -> Option<bool>;
+    fn exists(&self, _: Guid) -> bool { true }
     fn indicators(&self, veh: Guid, mode: IndicatorMode);
     fn release_indicators(&self, veh: Guid);
     fn siren(&self, veh: Guid, level: u8);
@@ -140,11 +148,19 @@ struct Live<'a>(&'a Mod);
 
 impl Car for Live<'_> {
     fn headlights(&self, veh: Guid, on: bool) {
-        crate::vehicle_lights::write_headlights(self.0, veh, on, false);
+        crate::vehicle_lights::write_low_beams(self.0, veh, on);
     }
     fn release_headlights(&self, veh: Guid) {
         crate::vehicle_lights::release_headlights(self.0, veh);
-        crate::vehicle_lights::release_high_beams(self.0, veh);
+    }
+    fn high_beams(&self, veh: Guid, on: bool) -> bool {
+        crate::vehicle_lights::write_high_beams(self.0, veh, on)
+    }
+    fn high_live(&self, veh: Guid) -> Option<bool> {
+        crate::vehicle_lights::read_high_settled(self.0, veh)
+    }
+    fn exists(&self, veh: Guid) -> bool {
+        crate::world::existence(self.0, veh) == Some(true)
     }
     fn indicators(&self, veh: Guid, mode: IndicatorMode) {
         crate::vehicle_lights::write_indicators(self.0, veh, mode);
@@ -195,6 +211,10 @@ struct Drive {
     paced: Option<Wanted>,
     changed_ms: f64,
     headlights: ReassertEdge,
+    high_beams: ReassertEdge,
+    high_before: Option<bool>,
+    high_commanded: Option<bool>,
+    high_read_ms: Option<f64>,
     indicators: IndicatorApply,
     siren: SirenApply,
     head_held: bool,
@@ -230,6 +250,7 @@ impl Drive {
             self.changed_ms = now_ms;
         }
         self.headlights(car, veh, want.lights.headlights, now_ms);
+        self.high_beams(car, veh, want.lights.high_beams, now_ms);
         self.indicators(car, veh, want.lights.indicators, now_ms);
         self.siren(car, veh, want.lights.siren, now_ms);
         self.engine(car, veh, want.engine);
@@ -241,7 +262,7 @@ impl Drive {
     }
 
     fn holding(&self) -> bool {
-        self.head_held || self.indicators_held || self.siren_held.is_some() || self.engine_off
+        self.head_held || self.high_before.is_some() || self.indicators_held || self.siren_held.is_some() || self.engine_off
     }
 
     fn headlights(&mut self, car: &impl Car, veh: Guid, want: Option<bool>, now_ms: f64) {
@@ -266,6 +287,38 @@ impl Drive {
             car.headlights(veh, on);
             self.head_held = true;
         }
+    }
+
+    fn high_beams(&mut self, car: &impl Car, veh: Guid, want: Option<bool>, now_ms: f64) {
+        let Some(on) = want else { self.release_high(car, veh); return };
+        let need_original = self.high_before.is_none();
+        let due = self.high_read_ms.is_none_or(|last| now_ms - last >= STATUS_HOLD_CHECK_MS);
+        let live = if due && (need_original || self.high_beams.needs_hold_readback(on, now_ms, STATUS_HOLD_CHECK_MS)) {
+            self.high_read_ms = Some(now_ms);
+            car.high_live(veh)
+        } else { None };
+        if need_original {
+            let Some(before) = live else { return };
+            self.high_before = Some(before);
+        }
+        if self.high_beams.step_hold(on, live, now_ms, STATUS_HOLD_CHECK_MS).is_some() {
+            if car.high_beams(veh, on) {
+                self.high_commanded = Some(on);
+            } else {
+                self.high_before = None;
+                self.high_beams = ReassertEdge::default();
+            }
+        }
+    }
+
+    fn release_high(&mut self, car: &impl Car, veh: Guid) {
+        if let (Some(before), Some(commanded)) = (self.high_before.take(), self.high_commanded.take())
+            && before != commanded && car.high_live(veh) == Some(commanded)
+        {
+            car.high_beams(veh, before);
+        }
+        self.high_beams = ReassertEdge::default();
+        self.high_read_ms = None;
     }
 
     fn indicators(&mut self, car: &impl Car, veh: Guid, want: Option<IndicatorMode>, now_ms: f64) {
@@ -337,6 +390,8 @@ impl Drive {
 
     /// Everything written to `veh` goes back, at once.
     fn put_back(&mut self, car: &impl Car, veh: Guid) {
+        if !car.exists(veh) { return; }
+        self.release_high(car, veh);
         if self.head_held {
             car.release_headlights(veh);
         }
@@ -435,7 +490,11 @@ fn claim_lights(
 }
 
 /// `car.engine(on)`: whether the car we drive is held to this engine state.
-pub fn ask_engine(m: &Mod, owner: &str, on: bool) -> bool {
+pub fn ask_engine(m: &Mod, owner: &str, on: Option<bool>) -> bool {
+    let Some(on) = on else {
+        take(&mut state().holds.engine, owner, None);
+        return true;
+    };
     let racing = crate::race::current_lock().is_some();
     let mut s = state();
     let driving = driving_now(m, &mut s, Instant::now());
@@ -504,6 +563,7 @@ pub(crate) fn holding(owner: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reading {
     pub headlights: Option<bool>,
+    pub high_beams: Option<bool>,
     pub indicators: Option<IndicatorMode>,
     /// The emergency light pattern, 0 to 5. Not the sound: the game gives
     /// no way to read that.
@@ -566,6 +626,7 @@ mod tests {
     struct Fake {
         log: RefCell<Vec<String>>,
         low_beam: RefCell<Option<bool>>,
+        high: RefCell<Option<bool>>,
         indicators: RefCell<Option<IndicatorMode>>,
         level: RefCell<u8>,
         /// The game ignores the siren (the lightbar has not loaded).
@@ -595,6 +656,12 @@ mod tests {
                 .push(format!("headlights {} {on}", veh.low));
             *self.low_beam.borrow_mut() = Some(on);
         }
+        fn high_beams(&self, veh: Guid, on: bool) -> bool {
+            self.log.borrow_mut().push(format!("high_beams {} {on}", veh.low));
+            *self.high.borrow_mut() = Some(on);
+            true
+        }
+        fn high_live(&self, _veh: Guid) -> Option<bool> { *self.high.borrow() }
         fn release_headlights(&self, veh: Guid) {
             self.log
                 .borrow_mut()
@@ -648,6 +715,27 @@ mod tests {
     }
 
     const A: u64 = 1;
+
+    #[test]
+    fn low_beams_leave_high_alone_and_an_explicit_hold_restores_its_prior_value() {
+        let car = Fake::default();
+        *car.high.borrow_mut() = Some(true);
+        let mut d = Drive::default();
+        let mut want = Wanted {
+            lights: Lights { headlights: Some(true), ..Lights::default() },
+            ..Wanted::default()
+        };
+        assert_eq!(d.step(&car, Some(seat(A)), want, 0.0), Step::Held);
+        assert_eq!(car.count("high_beams"), 0);
+        assert_eq!(*car.high.borrow(), Some(true));
+        want.lights.high_beams = Some(false);
+        d.step(&car, Some(seat(A)), want, 250.0);
+        assert_eq!(*car.high.borrow(), Some(false));
+        want.lights.high_beams = None;
+        d.step(&car, Some(seat(A)), want, 500.0);
+        assert_eq!(*car.high.borrow(), Some(true));
+        assert_eq!(car.count("high_beams"), 2);
+    }
 
     #[test]
     fn a_pattern_is_written_once_and_kept_until_let_go() {
@@ -706,6 +794,7 @@ mod tests {
             let want = Wanted {
                 lights: Lights {
                     headlights: Some(true),
+                    high_beams: None,
                     indicators: Some(IndicatorMode::Hazard),
                     siren: Some(2),
                 },
@@ -810,6 +899,7 @@ mod tests {
         let want = Wanted {
             lights: Lights {
                 headlights: Some(true),
+                high_beams: None,
                 indicators: Some(IndicatorMode::Left),
                 siren: None,
             },

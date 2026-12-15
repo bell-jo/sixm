@@ -2709,6 +2709,7 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
             if let Some(mode) = now.indicators {
                 t.set("indicators", indicator_name(mode))?;
             }
+            if let Some(high) = now.high_beams { t.set("high_beams", high)?; }
             if let Some(level) = now.siren {
                 t.set("siren", level)?;
             }
@@ -2720,11 +2721,12 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         )))
     })?;
     let (mm, owner) = (m.clone(), vm.name().to_owned());
-    // Only a real boolean: Lua would count "off", 0 and nothing at all as
-    // an answer too, and a mistyped call must not stop an engine.
+    // A real boolean holds the engine; nil releases it without starting.
     vm.function("car", "engine", move |_, on: Value| {
-        let Value::Boolean(on) = on else {
-            return Err(mlua::Error::runtime("car.engine: true or false"));
+        let on = match on {
+            Value::Nil => None,
+            Value::Boolean(on) => Some(on),
+            _ => return Err(mlua::Error::runtime("car.engine: true, false, or nil to release")),
         };
         Ok(crate::car_lights::ask_engine(&mm, &owner, on))
     })
@@ -2747,11 +2749,13 @@ fn car_lights_from(t: &Table) -> Result<crate::car_lights::Lights, String> {
     for pair in t.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|e| e.to_string())?;
         let Value::String(key) = key else {
-            return Err("car.lights: options are headlights, indicators and siren".into());
+            return Err("car.lights: options are headlights, high_beams, indicators and siren".into());
         };
         match (&*key.to_str().map_err(|e| e.to_string())?, value) {
             ("headlights", Value::Boolean(on)) => lights.headlights = Some(on),
             ("headlights", _) => return Err("car.lights: headlights is true or false".into()),
+            ("high_beams", Value::Boolean(on)) => lights.high_beams = Some(on),
+            ("high_beams", _) => return Err("car.lights: high_beams is true or false".into()),
             ("indicators", Value::String(s)) => {
                 lights.indicators = Some(match &*s.to_str().map_err(|e| e.to_string())? {
                     "off" => IndicatorMode::Off,
@@ -2767,7 +2771,7 @@ fn car_lights_from(t: &Table) -> Result<crate::car_lights::Lights, String> {
                 lights.siren = Some(n as u8);
             }
             ("siren", _) => return Err("car.lights: siren is a whole number from 0 to 5".into()),
-            _ => return Err("car.lights: options are headlights, indicators and siren".into()),
+            _ => return Err("car.lights: options are headlights, high_beams, indicators and siren".into()),
         }
     }
     Ok(lights)
@@ -3366,14 +3370,16 @@ mod input_tests {
         // Outside a race the same calls are held, so the refusal below is the race's.
         drive_for_test(true);
         assert!(ask_lights(&m, "car-race-test", pattern));
-        assert!(ask_engine(&m, "car-race-test", false));
+        assert!(ask_engine(&m, "car-race-test", Some(false)));
         assert!(holding("car-race-test"));
+        assert!(ask_engine(&m, "car-race-test", None));
+        assert!(holding("car-race-test"), "the separate siren hold stays");
         crate::car_lights::release("car-race-test");
         assert!(!holding("car-race-test"));
         crate::race::set_lock(Some(crate::race::Lock { hour: 12, minute: 0, weather: 0, traffic: true }));
         drive_for_test(true);
         assert!(!ask_lights(&m, "car-race-test", pattern));
-        assert!(!ask_engine(&m, "car-race-test", false));
+        assert!(!ask_engine(&m, "car-race-test", Some(false)));
         assert!(!holding("car-race-test"));
     }
 
@@ -3394,6 +3400,7 @@ mod input_tests {
             assert(car.lights() == nil)
             -- letting go is never refused
             assert(car.lights({}) == true)
+            assert(car.engine() == true)
         "#).unwrap();
         assert!(!crate::car_lights::holding("car-test-calls"));
         for bad in [
@@ -3412,7 +3419,7 @@ mod input_tests {
             "car.lights({'left'})",
             "car.lights('left')",
             "car.engine('off')",
-            "car.engine()",
+            "car.lights({high_beams = 1})",
         ] {
             assert!(vm.load("bad", bad).is_err(), "{bad} should raise");
         }
@@ -3432,6 +3439,7 @@ mod input_tests {
             parse("return {headlights = false, indicators = 'left', siren = 3}"),
             Ok(Lights {
                 headlights: Some(false),
+                high_beams: None,
                 indicators: Some(IndicatorMode::Left),
                 siren: Some(3)
             })

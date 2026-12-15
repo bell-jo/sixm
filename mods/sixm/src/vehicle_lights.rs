@@ -1529,8 +1529,13 @@ static LOCAL_HOLD: Mutex<LightsHold> = Mutex::new(LightsHold::new());
 /// exist. Returns whether the mode and whether the high beams were written, so the
 /// caller knows what to put back later.
 pub(crate) fn write_headlights(m: &Mod, veh: Guid, on: bool, high_beams: bool) -> (bool, bool) {
+    (write_low_beams(m, veh, on), write_high_beams(m, veh, high_beams))
+}
+
+/// A local script's low-beam hold does not write the high-beam channel.
+pub(crate) fn write_low_beams(m: &Mod, veh: Guid, on: bool) -> bool {
     let mode = if on { 2 } else { 1 };
-    let (mut head, mut high) = (false, false);
+    let mut head = false;
     if m.native_exists(SET_HEADLIGHT_STATE_OF_VEHICLE) {
         m.call(
             SET_HEADLIGHT_STATE_OF_VEHICLE,
@@ -1542,6 +1547,12 @@ pub(crate) fn write_headlights(m: &Mod, veh: Guid, on: bool, high_beams: bool) -
         m.call(n::SET_VEHICLE_LIGHTS, &Args::new().guid(veh).int(mode));
         head = true;
     }
+    head
+}
+
+/// Write only the high-beam channel.
+pub(crate) fn write_high_beams(m: &Mod, veh: Guid, high_beams: bool) -> bool {
+    let mut high = false;
     if m.native_exists(SET_LIGHTS_STATE) {
         m.call(
             SET_LIGHTS_STATE,
@@ -1560,7 +1571,7 @@ pub(crate) fn write_headlights(m: &Mod, veh: Guid, on: bool, high_beams: bool) -
         );
         high = true;
     }
-    (head, high)
+    high
 }
 
 /// Hands the headlight mode back to the game's own (automatic).
@@ -1716,11 +1727,17 @@ pub(crate) fn read_settled(m: &Mod, veh: Guid) -> (Option<bool>, Option<Indicato
     }
 }
 
+pub(crate) fn read_high_settled(m: &Mod, veh: Guid) -> Option<bool> {
+    let raw = read_vehicle_lights_raw(m, veh);
+    if raw.entries_ready() { raw.high_beam } else { None }
+}
+
 /// What `car.lights()` tells a script about the car it drives.
 pub(crate) fn read_own(m: &Mod, veh: Guid) -> crate::car_lights::Reading {
     let (raw, comp_byte) = read_vehicle_lights_raw_with_comp(m, veh);
     crate::car_lights::Reading {
         headlights: raw.decode().0,
+        high_beams: raw.decode().1,
         indicators: raw.decode_indicators(),
         siren: read_siren_level(m, veh, comp_byte).map(|rb| rb.level().min(MAX_SIREN_LEVEL)),
     }
