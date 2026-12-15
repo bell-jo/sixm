@@ -532,11 +532,25 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
         Ok(())
     })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
-    vm.function("input", "block", move |_, (name, on): (String, bool)| {
-        let action = crate::control_actions::action(&name).ok_or_else(|| {
-            mlua::Error::runtime(format!("no control `{name}` (one of {})", crate::control_actions::names()))
-        })?;
+    vm.function("input", "block", move |_, (name, on): (Value, bool)| {
+        use crate::control_actions as control;
+        let action = match name {
+            Value::String(name) => name.to_str().ok().and_then(|n| control::action(&n)),
+            Value::Integer(n) => control::hash(n as f64),
+            Value::Number(n) => control::hash(n),
+            _ => None,
+        }.ok_or_else(|| mlua::Error::runtime("expected an INPUT_* name or a non-zero 32-bit action hash"))?;
         let mut s = shared.borrow_mut();
+        if on && !s.blocked.get(&owner).is_some_and(|held| held.contains(&action)) {
+            if s.blocked.get(&owner).is_some_and(|held| held.len() >= control::PER_RESOURCE) {
+                return Err(mlua::Error::runtime("too many blocked controls for this resource"));
+            }
+            if !s.blocked.values().any(|held| held.contains(&action))
+                && blocked_actions(&s).len() >= control::ALL
+            {
+                return Err(mlua::Error::runtime("too many blocked controls across resources"));
+            }
+        }
         let held = s.blocked.entry(owner.clone()).or_default();
         if on { held.insert(action); } else { held.remove(&action); }
         if held.is_empty() {
@@ -3454,6 +3468,30 @@ mod input_tests {
         // Giving back what was never taken leaves nothing behind.
         vm.load("none", "input.block('jump', false)").unwrap();
         assert!(shared.borrow().blocked.is_empty());
+    }
+
+    #[test]
+    fn input_block_accepts_open_names_and_hashes_without_growing_past_its_budget() {
+        let (vm, shared) = editor();
+        vm.load("block", r#"
+            for i = 1, 16 do input.block(i, true) end
+            input.block(1, true)
+            assert(not pcall(input.block, 17, true))
+            input.block(1, false)
+            input.block("INPUT_DUCK", true)
+        "#).unwrap();
+        let actions = super::blocked_actions(&shared.borrow());
+        assert_eq!(actions.len(), 16);
+        assert!(actions.contains(&crate::control_actions::action("INPUT_DUCK").unwrap()));
+        for i in 0..3 {
+            let other = Vm::new(&format!("other{i}"), Limits::CLIENT, |_| {}).unwrap();
+            input_claims(&other, &shared).unwrap();
+            other.load("block", &format!("for i = 1, 16 do input.block({} + i, true) end", (i + 1) * 100)).unwrap();
+        }
+        let other = Vm::new("last", Limits::CLIENT, |_| {}).unwrap();
+        input_claims(&other, &shared).unwrap();
+        other.load("limit", "input.block(2, true); assert(not pcall(input.block, 999, true))").unwrap();
+        assert_eq!(super::blocked_actions(&shared.borrow()).len(), 64);
     }
 
     /// Two resources block apart: one stopping keeps the other's.

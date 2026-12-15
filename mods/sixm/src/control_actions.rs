@@ -5,9 +5,8 @@
 //! an action is a 32-bit hash of its `INPUT_` name, the same name hash
 //! `script_markers::joaat` computes (`INPUT_AIM` is `0xF84FA74F`, which the mod
 //! already uses as `game_prompt::FOCUS`). So the table holds the names and the
-//! ids are worked out from them. None of the actions but `aim` has been seen
-//! working here yet: a wrong one does nothing, it breaks nothing. Each row is
-//! checked in the game before the name is kept (the `proven` column).
+//! ids are worked out from them. These are examples, not a supported list;
+//! even a name that resolves to an id still needs proof in the game.
 
 /// `(script name, the game's `INPUT_` name, proven in the game)`.
 const ACTIONS: &[(&str, &str, bool)] = &[
@@ -26,21 +25,30 @@ pub(crate) const PLAYER: i32 = 0;
 
 /// The action a script name stands for; the name is not case sensitive.
 pub(crate) fn action(name: &str) -> Option<u32> {
+    if name.len() > 96 { return None; }
     let name = name.to_ascii_lowercase();
-    ACTIONS
-        .iter()
-        .find(|(n, ..)| *n == name)
-        .map(|&(_, input, _)| crate::script_markers::joaat(input))
+    if let Some((_, input, _)) = ACTIONS.iter().find(|(n, ..)| *n == name) {
+        return Some(crate::script_markers::joaat(input));
+    }
+    let suffix = name.strip_prefix("input_")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let hash = crate::script_markers::joaat(&name);
+    (hash != 0).then_some(hash)
 }
 
-/// The names `input.block` takes, for the error message.
-pub(crate) fn names() -> String {
-    ACTIONS
-        .iter()
-        .map(|(n, ..)| *n)
-        .collect::<Vec<_>>()
-        .join(", ")
+pub(crate) fn hash(number: f64) -> Option<u32> {
+    if number.fract() != 0.0 || !(i32::MIN as f64..=u32::MAX as f64).contains(&number) {
+        return None;
+    }
+    let hash = number as i64 as u32;
+    (hash != 0).then_some(hash)
 }
+
+/// Bound game-thread native work after opening the name space.
+pub(crate) const PER_RESOURCE: usize = 16;
+pub(crate) const ALL: usize = 64;
 
 #[cfg(test)]
 mod tests {
@@ -81,5 +89,14 @@ mod tests {
         assert_eq!(action("Aim"), Some(crate::game_prompt::FOCUS));
         assert_eq!(action("ATTACK"), action("attack"));
         assert_eq!(action("menu"), None);
+        assert_eq!(action("input_aim"), action("aim"));
+        assert_eq!(action("INPUT_DUCK"), Some(crate::script_markers::joaat("INPUT_DUCK")));
+        assert_eq!(action("INPUT_"), None);
+        assert_eq!(action("INPUT_AIM "), None);
+        assert_eq!(hash(f64::from(crate::game_prompt::FOCUS)), action("aim"));
+        assert_eq!(hash(f64::from(crate::game_prompt::FOCUS as i32)), action("aim"));
+        for invalid in [0.0, 1.5, f64::NAN, f64::INFINITY, u32::MAX as f64 + 1.0] {
+            assert_eq!(hash(invalid), None);
+        }
     }
 }
