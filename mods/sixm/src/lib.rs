@@ -52,6 +52,7 @@ mod controller;
 mod pad_keys;
 mod pad_source;
 mod focus_release;
+mod control_actions;
 mod menu;
 mod modeswitch;
 mod net;
