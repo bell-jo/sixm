@@ -39,7 +39,10 @@
 //! - events `player_joined(player)`, `player_left(player)`,
 //!   `player_died(player, death)`, `player_respawned(player)`,
 //!   `resource_started(name)`, and `impact(from, impact)` when a player hits,
-//!   shoots or shoves someone else's entity (returning `false` cancels it).
+//!   shoots or shoves someone else's entity (returning `false` cancels it),
+//!   and `command(from, name, args)` when a player runs a command (`return
+//!   false, "why"` refuses it, and they are shown why; the console is never
+//!   asked).
 //!
 //! A command line from a player (`/name args` they typed that no client
 //! script took) runs the resource command `name` with the player as the
@@ -105,6 +108,9 @@ impl Manifest {
         }
     }
 }
+
+/// How many characters of a handler's reason for refusing a command the player is shown.
+const MOST_REASON: usize = 200;
 
 fn yes() -> bool {
     true
@@ -568,6 +574,32 @@ impl Host {
         go_on
     }
 
+    /// Why player `source` may not run command `name`, if a resource's `command` handler refuses it.
+    /// The notice they get: the reason the handler gave, cut to [`MOST_REASON`] characters.
+    fn refused(&self, source: u32, name: &str, args: &[String]) -> Option<String> {
+        if !self.running.values().any(|r| r.vm.handles("command")) {
+            return None;
+        }
+        let asked = [Json::from(source), Json::from(name), Json::from(args)];
+        let mut why = None;
+        for (rname, r) in &self.running {
+            if !r.vm.handles("command") {
+                continue;
+            }
+            let (refused, errors) = r.vm.refusal("command", &asked);
+            for e in errors {
+                (self.log)(format!("[{rname}] error: {e}"));
+            }
+            if let Some(reason) = refused {
+                why.get_or_insert(reason);
+            }
+        }
+        why.map(|reason| {
+            let reason: String = reason.trim().chars().take(MOST_REASON).collect();
+            if reason.is_empty() { format!("/{name} is not allowed right now") } else { reason }
+        })
+    }
+
     fn fire_all(&self, event: &str, args: &[Json]) {
         for (name, r) in &self.running {
             for e in r.vm.fire(event, args) {
@@ -587,6 +619,11 @@ impl Host {
             let Some(info) = r.vm.command_info(&name) else { continue };
             if info.restricted && source != 0 && !self.is_admin(source) {
                 return Err(format!("/{name}: only an admin may"));
+            }
+            if source != 0 {
+                if let Some(why) = self.refused(source, &name, &args) {
+                    return Err(why);
+                }
             }
             return match r.vm.command(&name, source, &args, line) {
                 Some(Err(e)) => {
