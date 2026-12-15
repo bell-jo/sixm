@@ -119,7 +119,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_for(true), offer());
-        assert_eq!(offer_for(false), Some(before | SHARED_WANTED));
+        assert_eq!(offer_for(false), Some(before | SHARED_WANTED | SHOVE));
     }
     #[test]
     fn snapshot_checks() {
