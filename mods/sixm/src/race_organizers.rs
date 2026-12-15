@@ -26,11 +26,13 @@ use crate::world;
 pub(crate) const DEFAULT_MODEL: u64 = 0x0c61_2b03_bf8b_de40;
 /// The most organizers asked for at once, all resources together.
 pub(crate) const MOST: usize = 64;
-/// The most one resource other than the race places (`peds.place`).
+/// Cap for the new general API. The original race API keeps its historical
+/// allowance so existing courses are not truncated; it still takes from the
+/// same shared 64, with no separate pool or privileged allocation.
 pub(crate) const PER_RESOURCE: usize = 16;
 /// How often one resource may change what it places: a person is made and
-/// removed with each change, so a script that moves them every frame is told
-/// no instead.
+/// removed with each change, so this bounds native creation and retirement
+/// work instead of letting a script move its set every frame.
 pub(crate) const CHANGE_EVERY: Duration = Duration::from_secs(1);
 /// Made within this many metres of the player, taken away past `FAR`.
 const NEAR: f32 = 120.0;
@@ -681,6 +683,7 @@ fn ask(m: &Mod, w: &Want) -> Ask {
     let at = Vector3::new(w.at[0], w.at[1], w.at[2]);
     choose(
         world::model_validity(m, w.model),
+        || m.call(larp_mod_api::natives::IS_MODEL_A_PED, &larp_mod_api::Args::new().u64(w.model)).map(|r| r.bool()),
         || world::load_model(m, w.model),
         crate::pool::ped_snapshot,
         || world::request_ped(m, w.model, at, w.heading),
@@ -694,12 +697,18 @@ fn ask(m: &Mod, w: &Want) -> Ask {
 /// refused.
 fn choose(
     valid: Option<bool>,
+    is_ped: impl FnOnce() -> Option<bool>,
     load: impl FnOnce() -> bool,
     snapshot: impl FnOnce() -> Option<Vec<Guid>>,
     request: impl FnOnce() -> bool,
 ) -> Ask {
     if valid == Some(false) {
         return Ask::Refused("not a model");
+    }
+    match is_ped() {
+        Some(true) => (),
+        Some(false) => return Ask::Refused("not a person's model"),
+        None => return Ask::Refused("the model's kind could not be read"),
     }
     if !load() {
         return Ask::Loading;
@@ -1023,6 +1032,7 @@ mod tests {
         let calls = Cell::new(0);
         let out = choose(
             Some(false),
+            || panic!("a known invalid model is not classified"),
             || {
                 calls.set(calls.get() + 1);
                 true
@@ -1039,13 +1049,21 @@ mod tests {
         assert!(matches!(out, Ask::Refused("not a model")));
         assert_eq!(calls.get(), 0);
         // Still loading: asked again next frame, so not a refusal.
-        assert!(matches!(choose(Some(true), || false, people, || true), Ask::Loading));
-        assert!(matches!(choose(None, || false, people, || true), Ask::Loading));
+        assert!(matches!(choose(Some(true), || Some(true), || false, people, || true), Ask::Loading));
+        assert!(matches!(choose(None, || Some(true), || false, people, || true), Ask::Loading));
+        // Model validity cannot substitute for a positive ped classification.
+        for (kind, reason) in [(Some(false), "not a person's model"), (None, "the model's kind could not be read")] {
+            let out = choose(Some(true), || kind,
+                || panic!("refused model cannot load"),
+                || panic!("refused model cannot snapshot"),
+                || panic!("refused model cannot create"));
+            assert!(matches!(out, Ask::Refused(why) if why == reason));
+        }
         // A game that cannot list its people, or will not make one: refused.
-        assert!(matches!(choose(Some(true), || true, || None, || true), Ask::Refused(_)));
-        assert!(matches!(choose(None, || true, people, || false), Ask::Refused("the game would not make one")));
+        assert!(matches!(choose(Some(true), || Some(true), || true, || None, || true), Ask::Refused(_)));
+        assert!(matches!(choose(None, || Some(true), || true, people, || false), Ask::Refused("the game would not make one")));
         // Loaded and made: asked, with the people there before.
-        let Ask::Asked(before) = choose(Some(true), || true, people, || true) else { panic!("not asked") };
+        let Ask::Asked(before) = choose(Some(true), || Some(true), || true, people, || true) else { panic!("not asked") };
         assert_eq!(before, HashSet::from([guid]));
         // A refused request waits out `RETRY_AFTER` and then is asked again.
         assert!(!retry_due(Duration::ZERO));
