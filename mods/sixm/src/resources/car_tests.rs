@@ -285,6 +285,14 @@ fn the_driver_of_a_car_in_free_roam_repairs_it_and_turns_it_upright() {
     GAME.with_borrow_mut(|g| (g.in_car, g.body) = (true, 0.5));
     assert_eq!(call(&vm, REPAIR), (true, None));
     assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // Once whole, asking again changes nothing in the game (each repair
+    // leaves a record in the game for good).
+    GAME.with_borrow_mut(|g| g.body = 1.0);
+    for _ in 0..3 {
+        assert_eq!(call(&vm, REPAIR), (false, Some("The car is not damaged.".into())));
+    }
+    assert!(changes().is_empty(), "an undamaged car was repaired");
+    GAME.with_borrow_mut(|g| g.body = 0.5);
     // Not while it moves.
     GAME.with_borrow_mut(|g| g.speed = 3.0);
     for code in [REPAIR, FLIP] {

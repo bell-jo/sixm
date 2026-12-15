@@ -96,9 +96,29 @@ fn run(m: &Mod, v: &View, action: &str) -> Result<Option<Pending>, &'static str>
 /// back when the resource stops or fails to start.
 pub(crate) fn act(m: &Mod, v: Option<&View>, action: &str) -> Result<(), &'static str> {
     let v = v.ok_or("Not connected to a server.")?;
+    // Each repair makes the game keep a record for good (see `set_body`), and
+    // car-tools has the server's wait between them; a script has none. So a
+    // repair only reaches the game for a car that is damaged: a script that
+    // asks every frame changes nothing after the first.
+    if action == "fix" && health(m).is_some_and(|(body, parts)| undamaged(body, parts)) {
+        return Err("The car is not damaged.");
+    }
     // A repair is not confirmed after a moment as it is for car-tools: the
     // script is told the game took the call, and reads `car.health()`.
     run(m, v, action).map(|_| ())
+}
+
+/// Full body health and no broken window or door: nothing to repair.
+fn undamaged(body: f32, parts: u32) -> bool {
+    body >= 0.999 && parts == 0
+}
+
+#[test]
+fn only_a_damaged_car_is_repaired() {
+    assert!(undamaged(1.0, 0));
+    assert!(!undamaged(0.98, 0), "a dented body");
+    assert!(!undamaged(1.0, 1), "a broken window");
+    assert!(!undamaged(1.0, 1 << 8), "a broken door");
 }
 
 /// The car the player is in, as the script reads it: body health as the game
