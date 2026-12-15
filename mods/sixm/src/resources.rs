@@ -2308,12 +2308,47 @@ impl Runtime {
                 Ok(())
             })?;
         }
+        car_functions(vm, &self.shared, m)?;
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;
         vm.set("CLIENT", true)?;
         Ok(())
     }
 }
+
+/// `car.repair()` and `car.flip()` for the car you drive, and `car.health()`
+/// for the car you are in. A call that cannot be done answers false and why.
+/// No request is kept, so nothing is given back when the resource stops or
+/// fails to start.
+fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
+    let act = |action: &'static str| {
+        let (shared, m) = (shared.clone(), m.clone());
+        move |_: &mlua::Lua, ()| {
+            let sh = shared.borrow();
+            Ok(
+                match crate::damage::tools::act(&m, sh.view.as_ref(), action) {
+                    Ok(()) => (true, None),
+                    Err(why) => (false, Some(why)),
+                },
+            )
+        }
+    };
+    vm.function("car", "repair", act("fix"))?;
+    vm.function("car", "flip", act("flip"))?;
+    let m = m.clone();
+    vm.function("car", "health", move |lua, ()| {
+        let Some((body, parts)) = crate::damage::tools::health(&m) else {
+            return Ok(None);
+        };
+        let t = lua.create_table()?;
+        t.set("body", body)?;
+        t.set("parts", parts)?;
+        Ok(Some(t))
+    })
+}
+
+#[cfg(test)]
+mod car_tests;
 
 #[cfg(test)]
 mod input_tests {

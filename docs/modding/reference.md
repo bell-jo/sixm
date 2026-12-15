@@ -106,6 +106,9 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `teleport.busy` | none | Boolean: move pending. | `teleport.busy()` |
 | `teleport.player` | `who` | Void. Go near a player, as `/tp who` does: a name start or `#id`. Errors if empty. | `teleport.player("#5")` |
 | `car_tool` | `action` | Only in car-tools. `fix` or `flip` for the car you drive; the result is shown as a notice. | `car_tool("fix")` |
+| `car.repair` | none | Boolean, and why when false. Repairs the car you drive: its body, windows and doors. Only from the driver's seat of your own car, standing still, in free roam; otherwise false and a short reason. The body reads full on the next frames; read `car.health()` to see it. Queues nothing, so nothing to give back when the resource stops. | `car.repair()` |
+| `car.flip` | none | Boolean, and why when false. Stands the car you drive back on its wheels, in place. Same rules as `car.repair`, and the car must be on its side or roof with no other player within 3 metres. | `car.flip()` |
+| `car.health` | none | Table `{body, parts}` for the car you are in (any seat), or nil when not in one or it is wrecked. `body` is body health as the game reads it, 0 to 1. `parts` is a whole number of bits: broken windows from bit 0, broken doors from bit 8. Read only: there is no setter for body, engine or tank health, because setting body health again keeps a record in the game for good and engine health does not read back what was set. | `local h = car.health()` |
 | `IsTitleOverlayOpen` | none | Boolean: title map/overlay state. | `IsTitleOverlayOpen()` |
 | `ui.page` | `page?` | Client boolean. [F3 page](menu-pages.md) for this VM; nil removes. Reserved for the menu directory in peds. | `ui.page(nil)` |
 | `ui.show` | `surface, columns, rows` | Boolean success. HUD unavailable while console open. Invalid surface raises. | `ui.show("left", 20, {{spans={{0,"Hi"}}}})` |
