@@ -844,9 +844,15 @@ pub(crate) mod tests {
         m.tick(&w, HERE, false, &mut g);
         assert_eq!(m.alive(), LIVE_AT_MOST);
         assert!(m.live.iter().any(|l| l.owner == "c"));
-        // One only a metre nearer than the farthest does not churn.
+        // A resource far under its share takes another place, even a little farther out.
         let made = g.made;
         w.set("c", name("close"), spec(17.5)).unwrap();
+        m.tick(&w, HERE, false, &mut g);
+        assert_eq!(g.made, made + 1);
+        assert_eq!(m.alive(), LIVE_AT_MOST);
+        // One of a resource's own, only a metre nearer than its farthest, does not churn.
+        let made = g.made;
+        w.set("a", name("close"), spec(16.5)).unwrap();
         m.tick(&w, HERE, false, &mut g);
         assert_eq!(g.made, made);
     }
