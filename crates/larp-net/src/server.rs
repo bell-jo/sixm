@@ -512,6 +512,8 @@ struct Hub {
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
     object_relays: BTreeMap<u32, ObjectRelay>,
+    script_looks: VecDeque<u32>,
+    script_looks_sent: Instant,
     /// Zones whose games share none of their own people, traffic and parked
     /// cars: only what players and scripts put there is seen in one.
     quiet_zones: std::collections::BTreeSet<u32>,
@@ -556,6 +558,7 @@ impl Hub {
     fn remove_object(&mut self, id: u32) -> Option<NetObject> {
         self.grants.remove(&id);
         self.object_relays.remove(&id);
+        self.script_looks.retain(|queued| *queued != id);
         self.objects.remove(&id)
     }
     fn world_now(&self) -> World {
@@ -1449,15 +1452,16 @@ impl Handle {
             }
             Some(_) => {}
         }
+        let pending = h.script_looks.contains(&object);
+        if !pending && h.script_looks.len() >= 128 {
+            return Err("the script looks queue is full; try again");
+        }
         let o = h.objects.get_mut(&object).ok_or("no such object")?;
         let before = o.looks.as_ref().map(|l| l.version);
         let version = o.set_looks(set)?;
-        if before == Some(version) {
-            // Looks that are already stored change nothing, so nobody is told.
-            return Ok(version);
+        if before != Some(version) && !pending {
+            h.script_looks.push_back(object);
         }
-        let update = ServerMsg::Object { object: o.clone() };
-        h.tell_zone(h.zone_of(owner), 0, &update);
         Ok(version)
     }
 
@@ -1552,6 +1556,8 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         grants: BTreeMap::new(),
         objects: BTreeMap::new(),
         object_relays: BTreeMap::new(),
+        script_looks: VecDeque::new(),
+        script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
         event_limit: options.event_limit,
         character_names,
@@ -1631,6 +1637,18 @@ async fn keep(shared: Shared, log: Log) {
         // Populations.
         let told: Vec<(u32, Option<u32>, u32)> = {
             let mut h = hub(&shared);
+            // One bounded zone-wide batch per second, even after a late
+            // keeper tick. An object appears once and carries its latest set.
+            if h.script_looks_sent.elapsed() >= Duration::from_secs(1) {
+                h.script_looks_sent = Instant::now();
+                for _ in 0..16 {
+                    let Some(id) = h.script_looks.pop_front() else { break };
+                    let Some(o) = h.objects.get(&id) else { continue };
+                    let zone = h.zone_of(o.owner);
+                    let update = ServerMsg::Object { object: o.clone() };
+                    h.tell_zone(zone, 0, &update);
+                }
+            }
             h.sync_things();
             let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
             let before: BTreeMap<u32, Option<u32>> = h.peers.iter().map(|(id, p)| (*id, p.population.and_then(|(l, _)| l))).collect();
@@ -2936,6 +2954,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if me.conn.stable_id() != conn.stable_id() { continue; }
                         let zone = me.zone;
                         let visible = h.objects.get(&object).is_some_and(|o| o.street.is_none() || h.object_relays.contains_key(&object));
+                        // Do not let a pre-publication owner read replace a
+                        // newer explicit set still waiting in the batch.
+                        if h.script_looks.contains(&object) { continue; }
                         let Some(o) = h.objects.get_mut(&object) else { continue };
                         if o.cache_looks(id, looks) != crate::proto::LooksCacheResult::Updated { continue; }
                         let update = ServerMsg::Object { object: o.clone() };

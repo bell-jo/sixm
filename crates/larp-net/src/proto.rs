@@ -622,16 +622,27 @@ impl NetObject {
             return Err("a slot is listed twice");
         }
         let prev = self.looks.as_ref().map_or(0, |l| l.version);
+        let last = self.looks.as_ref().filter(|l| l.kit == set.kit);
+        let mut parts = set.parts;
+        if let Some(last) = last {
+            parts.extend(last.parts.iter().copied().filter(|(slot, item)| {
+                slots.binary_search(slot).is_err() && items.binary_search(item).is_err()
+            }));
+        }
+        if parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
         // A set that gives no dirt leaves the stored dirt as it is.
         let dirt_level = set.dirt_level.or(self.looks.as_ref().and_then(|l| l.dirt_level));
         let looks = VehicleLooks {
             version: prev.max(1),
             model: self.model,
             preset: self.looks.as_ref().map_or(0, |l| l.preset),
-            parts_complete: true,
-            extras_mask: None,
+            kit: set.kit,
+            parts,
+            parts_complete: last.is_none_or(|l| l.parts_complete),
+            extras_mask: last.and_then(|l| l.extras_mask),
             dirt_level,
-            ..set
         };
         let Some(canon) = looks.checked() else {
             return Err("no looks given");
@@ -2355,6 +2366,16 @@ mod vehicle_paint_tests {
         read.looks = Some(VehicleLooks { version: 3, model: 77, kit: 5, preset: 9, parts: vec![(1, 2)], ..VehicleLooks::default() });
         assert_eq!(read.set_looks(set(5, vec![(1, 2)])), Ok(3));
         assert_eq!(read.looks.as_ref().map(|l| l.preset), Some(9));
+
+        let old = read.looks.as_mut().unwrap();
+        old.parts_complete = false;
+        old.parts = vec![(1, 2), (3, 4), (5, 6)];
+        assert_eq!(read.set_looks(set(5, vec![(3, 8)])), Ok(4));
+        let kept = read.looks.as_ref().unwrap();
+        assert_eq!(kept.parts, [(1, 2), (3, 8), (5, 6)]);
+        assert!(!kept.parts_complete);
+        assert_eq!(read.set_looks(set(5, vec![(7, 8)])), Ok(5));
+        assert_eq!(read.looks.as_ref().unwrap().parts, [(1, 2), (5, 6), (7, 8)]);
 
         // Only a car a game runs: a person, and ambient traffic.
         let mut ped = car();
