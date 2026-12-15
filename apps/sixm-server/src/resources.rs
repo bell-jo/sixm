@@ -112,6 +112,34 @@ impl Manifest {
 /// How many characters of a handler's reason for refusing a command the player is shown.
 const MOST_REASON: usize = 200;
 
+#[derive(Default)]
+struct RefusalLog {
+    since: Option<Instant>,
+    logged: u8,
+    suppressed: u64,
+}
+impl RefusalLog {
+    fn note(&mut self, now: Instant) -> (bool, u64) {
+        let mut summary = 0;
+        if self.since.is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1)) {
+            self.since = Some(now);
+            self.logged = 0;
+            summary = std::mem::take(&mut self.suppressed);
+        }
+        let allowed = self.logged < 8;
+        if allowed {
+            self.logged += 1;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+        (allowed, summary)
+    }
+}
+
+fn refusal_text(s: &str, max: usize) -> String {
+    s.trim().chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
 fn yes() -> bool {
     true
 }
@@ -266,6 +294,7 @@ struct Host {
     /// Every resource's commands, kept for `commands()`, with the resource
     /// each is from.
     commands: std::rc::Rc<std::cell::RefCell<Vec<(sixm_script::CommandInfo, String)>>>,
+    refusal_log: std::cell::RefCell<RefusalLog>,
 }
 
 /// A path in a manifest: relative, inside the resource.
@@ -385,6 +414,7 @@ impl Host {
             running: BTreeMap::new(),
             later: Default::default(),
             commands: Default::default(),
+            refusal_log: Default::default(),
         }
     }
 
@@ -574,29 +604,33 @@ impl Host {
         go_on
     }
 
-    /// Why player `source` may not run command `name`, if a resource's `command` handler refuses it.
-    /// The notice they get: the reason the handler gave, cut to [`MOST_REASON`] characters.
-    fn refused(&self, source: u32, name: &str, args: &[String]) -> Option<String> {
-        if !self.running.values().any(|r| r.vm.handles("command")) {
+    /// Only the command's owner can veto it. Reasons are single-line.
+    fn refused(&self, owner: &str, vm: &Vm, source: u32, name: &str, args: &[String]) -> Option<String> {
+        if !vm.handles("command") {
             return None;
         }
         let asked = [Json::from(source), Json::from(name), Json::from(args)];
-        let mut why = None;
-        for (rname, r) in &self.running {
-            if !r.vm.handles("command") {
-                continue;
-            }
-            let (refused, errors) = r.vm.refusal("command", &asked);
-            for e in errors {
-                (self.log)(format!("[{rname}] error: {e}"));
-            }
-            if let Some(reason) = refused {
-                why.get_or_insert(reason);
-            }
+        let (refused, errors) = vm.refusal("command", &asked);
+        for e in errors {
+            (self.log)(format!("[{owner}] error: {e}"));
         }
-        why.map(|reason| {
-            let reason: String = reason.trim().chars().take(MOST_REASON).collect();
-            if reason.is_empty() { format!("/{name} is not allowed right now") } else { reason }
+        refused.map(|reason| {
+            let (allowed, suppressed) = self.refusal_log.borrow_mut().note(Instant::now());
+            if suppressed > 0 {
+                (self.log)(format!("command refusals: {suppressed} log entries suppressed"));
+            }
+            if allowed {
+                let name = refusal_text(name, 64);
+                let owner = refusal_text(owner, 64);
+                (self.log)(format!("[{owner}] refused command /{name}"));
+            }
+            let reason = refusal_text(&reason, MOST_REASON);
+            let why = reason.trim();
+            if why.is_empty() {
+                format!("/{} is not allowed right now", refusal_text(name, 64))
+            } else {
+                why.to_owned()
+            }
         })
     }
 
@@ -621,7 +655,7 @@ impl Host {
                 return Err(format!("/{name}: only an admin may"));
             }
             if source != 0 {
-                if let Some(why) = self.refused(source, &name, &args) {
+                if let Some(why) = self.refused(rname, &r.vm, source, &name, &args) {
                     return Err(why);
                 }
             }

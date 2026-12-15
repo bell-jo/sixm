@@ -1394,12 +1394,16 @@ fn a_resource_can_refuse_a_players_command_and_say_why() {
             register_command("staff", function(src) net.emit(-1, "gate:ran", {name = "staff", src = src}) end, {restricted = true})
             on("command", function(src, name, args)
                 net.emit(-1, "gate:asked", {src = src, name = name, args = args})
-                if name == "hello" and args[1] == "no" then return false, "not now" end
+                if name == "hello" and args[1] == "no" then return false, "not \nnow" end
+                if name == "late" then return false, "first reason" end
                 if name == "bare" then return false end
                 if name == "long" then return false, string.rep("x", 500) end
                 if name == "boom" then error("handler broke") end
                 if name == "spin" then while true do end end
                 if name == "staff" then return false, "never read" end
+            end)
+            on("command", function(_, name)
+                if name == "late" then return false, "second reason" end
             end)
         "#),
         ("also", r#"
@@ -1476,14 +1480,15 @@ fn a_resource_can_refuse_a_players_command_and_say_why() {
     assert_eq!(names(&seen, "gate:ran").len(), 2, "spin ran: {seen:?}");
     assert!(log.lock().unwrap().iter().any(|l| l.contains("[gate]") && l.contains("took longer")), "{:?}", log.lock().unwrap());
 
-    // Another resource's no counts, whichever resource owns the command, and a later handler's too.
-    for (line, why) in [("both", "also no"), ("late", "second handler")] {
-        let seen = run(line);
-        assert_eq!(names(&seen, "notice"), vec![json!(why)], "{line}");
-        assert_eq!(names(&seen, "gate:ran").len(), 1, "{line}");
-        let asked: Vec<_> = names(&seen, "gate:asked").iter().map(|v| v["name"].clone()).collect();
-        assert!(asked.contains(&json!(line)), "the other resource was asked too, after the no: {asked:?}");
-    }
+    // A different resource cannot veto the owner's command.
+    let seen = run("both");
+    assert!(names(&seen, "notice").is_empty());
+    assert_eq!(names(&seen, "gate:ran").len(), 2);
+    // The first handler in the command's own resource wins.
+    let seen = run("late");
+    assert_eq!(names(&seen, "notice"), [json!("first reason")]);
+    assert_eq!(names(&seen, "gate:ran").len(), 1);
+    assert!(log.lock().unwrap().iter().any(|l| l.contains("[gate] refused command /hello")));
 
     // Not asked at all: a command nobody has, and a restricted one a player may not run.
     let seen = run("nothing");
@@ -1511,4 +1516,18 @@ fn a_resource_can_refuse_a_players_command_and_say_why() {
 
     drop((a, server));
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn refusal_audit_is_bounded_and_strips_control_characters() {
+    let now = Instant::now();
+    let mut log = super::RefusalLog::default();
+    for _ in 0..8 {
+        assert_eq!(log.note(now), (true, 0));
+    }
+    for _ in 0..5 {
+        assert_eq!(log.note(now), (false, 0));
+    }
+    assert_eq!(log.note(now + Duration::from_secs(1)), (true, 5));
+    assert_eq!(super::refusal_text(" hi\nthere\x07 ", 20), "hithere");
 }
