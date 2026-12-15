@@ -1039,7 +1039,7 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
 /// known. Only `player` and `players` carry it, as with `car`.
 fn with_weapon(player: &mut Json, weapon: Option<u64>) {
     if let Some(w) = weapon {
-        player["weapon"] = Json::String(format!("{w:x}"));
+        player["weapon"] = Json::String(format!("{w:08x}"));
     }
 }
 

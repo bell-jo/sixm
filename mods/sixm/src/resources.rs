@@ -625,7 +625,7 @@ fn health_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
 /// A weapon hash as `weapon.current` gives it: lower-case hex, no prefix, the
 /// form the weapons resource names them in. 0 is none known: nil.
 fn weapon_hex(hash: u64) -> Option<String> {
-    (hash != 0).then(|| format!("{hash:x}"))
+    (hash != 0).then(|| format!("{hash:08x}"))
 }
 
 /// `input.hide_pad`'s button names: GameInput's gamepad bits (v0). Menu and
@@ -3094,7 +3094,7 @@ mod input_tests {
     #[test]
     fn a_weapon_is_given_as_bare_hex_and_zero_is_nothing() {
         assert_eq!(weapon_hex(0x362c_337e).as_deref(), Some("362c337e"));
-        assert_eq!(weapon_hex(0x0208_ac5f).as_deref(), Some("208ac5f"), "no padding, as the weapons resource's names");
+        assert_eq!(weapon_hex(0x0208_ac5f).as_deref(), Some("0208ac5f"), "padded as the weapons resource's names");
         assert_eq!(weapon_hex(0), None);
     }
 
