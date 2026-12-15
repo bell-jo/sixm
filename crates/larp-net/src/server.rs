@@ -3360,7 +3360,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 
 #[test]
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
-    use crate::world::{COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
+    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
     let all = offer();
     assert_eq!(welcome_bits(all, true), all);
     assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
