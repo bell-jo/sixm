@@ -1364,6 +1364,44 @@ impl Handle {
         Some(object.id)
     }
 
+    /// Sets the looks of shared car `object` to `set` (kit, preset, parts and
+    /// dirt; version and model are the server's to fill in) and tells everyone
+    /// in its zone, its owner included, who bring their copies to it. Returns
+    /// the version now stored, or why not. Looks the car already has change
+    /// nothing and are not sent. A car whose owner's connection did
+    /// not agree to [`crate::world::CAR_LOOKS`] is refused, as its copy would
+    /// then differ from what the server holds.
+    pub fn set_car_looks(
+        &self,
+        object: u32,
+        set: crate::proto::VehicleLooks,
+    ) -> Result<u32, &'static str> {
+        let mut h = hub(&self.hub);
+        let owner = h.objects.get(&object).ok_or("no such object")?.owner;
+        match h.peers.get(&owner) {
+            None => return Err("its owner is not connected"),
+            Some(p) if p.mod_bits & crate::world::CAR_LOOKS == 0 => {
+                return Err("its owner's game is too old to take looks");
+            }
+            Some(_) => {}
+        }
+        let o = h.objects.get_mut(&object).ok_or("no such object")?;
+        let before = o.looks.as_ref().map(|l| l.version);
+        let version = o.set_looks(set)?;
+        if before == Some(version) {
+            // Looks that are already stored change nothing, so nobody is told.
+            return Ok(version);
+        }
+        let update = ServerMsg::Object { object: o.clone() };
+        h.tell_zone(h.zone_of(owner), 0, &update);
+        Ok(version)
+    }
+
+    /// The looks stored for shared car `object`, if it has any.
+    pub fn car_looks(&self, object: u32) -> Option<crate::proto::VehicleLooks> {
+        hub(&self.hub).objects.get(&object)?.looks.clone()
+    }
+
     /// Removes a shared object, whoever's it is.
     pub fn remove_object(&self, object: u32) -> bool {
         let mut h = hub(&self.hub);
@@ -3336,3 +3374,20 @@ fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
 #[cfg(test)]
 #[path = "crowd_meter.rs"]
 pub(crate) mod crowd_meter;
+
+#[cfg(test)]
+mod car_looks_tests {
+    use super::*;
+
+    #[test]
+    fn looks_are_not_set_on_a_car_whose_owner_is_not_connected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 2, ..Default::default() };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let car: NetObject = serde_json::from_str(r#"{"id":8,"owner":99,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#).unwrap();
+        hub(&server.hub).objects.insert(8, car);
+        let set = crate::proto::VehicleLooks { kit: 5, parts: vec![(1, 2)], ..Default::default() };
+        assert_eq!(server.handle().set_car_looks(8, set), Err("its owner is not connected"));
+        assert_eq!(server.handle().car_looks(8), None);
+    }
+}

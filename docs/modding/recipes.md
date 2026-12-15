@@ -256,3 +256,29 @@ register_command("breaksoon", function()
     end
 end, {restricted=true, help="Announce a break"})
 ```
+
+## 9. Keep a car's looks
+
+`/loaner` from recipe 5, but the new car gets the looks of the one it replaces. The looks are the game's own hashes, read back from the old car with `car_looks`, so none are made up. Both cars must be the same model, as another model does not take every part.
+
+```toml
+server_scripts = ["server.luau"]
+```
+
+`server.luau`
+
+```lua
+local cars, nextTry = {}, {}
+register_command("loaner", function(id)
+    local p = player(id)
+    if not p or not p.pos or now() < (nextTry[id] or 0) then return end
+    nextTry[id] = now() + 10
+    local kept = cars[id] and car_looks(cars[id])
+    if cars[id] then remove_object(cars[id]) end
+    cars[id] = spawn_car(id, "3d45e1e69ec09232")
+    if cars[id] and kept then
+        local ok, why = set_car_looks(cars[id], kept)
+        if not ok then notice(id, "Your looks were not kept: " .. why) end
+    end
+end)
+```
