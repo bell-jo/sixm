@@ -4,9 +4,12 @@ pub const MAP: u32 = 1;
 pub const COMPACT_POSE: u32 = 8;
 /// States without their default fields: [`crate::compact_state`].
 pub const COMPACT_STATE: u32 = 16;
-const ENABLED: u32 = COMPACT_POSE | COMPACT_STATE; // MAP stays off
+/// Voice frames sent with the Radio key held ([`crate::proto::encode_voice_radio`]),
+/// and the server's word that a player is on a radio channel (`sixm:voice:radio`).
+pub const RADIO_VOICE: u32 = 32;
+const ENABLED: u32 = COMPACT_POSE | COMPACT_STATE | RADIO_VOICE; // MAP stays off
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
-    let bits = local & peer.unwrap_or(0) & (MAP | COMPACT_POSE | COMPACT_STATE);
+    let bits = local & peer.unwrap_or(0) & (MAP | COMPACT_POSE | COMPACT_STATE | RADIO_VOICE);
     (bits != 0).then_some(bits)
 }
 pub fn offer() -> Option<u32> {
@@ -72,7 +75,25 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(COMPACT_POSE | COMPACT_STATE));
+        assert_eq!(offer(), Some(COMPACT_POSE | COMPACT_STATE | RADIO_VOICE));
+    }
+    #[test]
+    fn radio_voice_needs_both_sides() {
+        // What a build from before the bit offers, and what a server from before it answers with.
+        let before = COMPACT_POSE | COMPACT_STATE;
+        assert_eq!(
+            accepted(Some(before)),
+            Some(before),
+            "an old client or an old server's answer: no radio voice"
+        );
+        assert_eq!(accepted(offer()), offer());
+        assert_eq!(accepted(offer()).unwrap() & RADIO_VOICE, RADIO_VOICE);
+        assert_eq!(
+            accepted(Some(RADIO_VOICE)),
+            Some(RADIO_VOICE),
+            "a bit of its own: it does not ride on another"
+        );
+        assert_eq!(accepted(None), None);
     }
     #[test]
     fn snapshot_checks() {
