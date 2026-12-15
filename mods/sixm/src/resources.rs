@@ -699,18 +699,26 @@ fn ground_markers(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Res
             &words_set.kinds,
             Shape::parse,
             Shape::Cylinder,
-            "\"cylinder\" or \"chevron\"",
+            "\"cylinder\", \"chevron\" or \"pink_cylinder\"",
         )?;
+        let colour_key = if !matches!(t.get::<Value>("colour")?, Value::Nil) { "colour" } else { "color" };
         let colour = marker_word(
             &t,
-            "colour",
+            colour_key,
             &words_set.colours,
             Colour::parse,
             Colour::Red,
-            "\"red\", \"blue\", \"green\", \"yellow\" or \"white\"",
+            "a colour name (letters, digits and underscores)",
         )?;
         let scale = t.get::<Option<f64>>("scale")?.unwrap_or(1.0);
-        let spec = Spec::new(at, shape, colour, scale).map_err(mlua::Error::runtime)?;
+        let rotation = [
+            t.get::<Option<f64>>("rx")?.unwrap_or(0.0),
+            t.get::<Option<f64>>("ry")?.unwrap_or(0.0),
+            t.get::<Option<f64>>("rz")?.unwrap_or(0.0),
+        ];
+        let alpha = t.get::<Option<f64>>("alpha")?.unwrap_or(1.0);
+        let spec = Spec::new(at, shape, colour, scale)
+            .and_then(|s| s.styling(rotation, alpha)).map_err(mlua::Error::runtime)?;
         with_marker_id("marker.set", &id, &words_set.ids, |id| {
             if !supported {
                 return Ok(false);
@@ -3526,7 +3534,7 @@ mod input_tests {
             ("{x=1e9, y=2, z=3}", "within"),
             ("{x=1, y=2, z=3, kind='ring'}", "kind is"),
             ("{x=1, y=2, z=3, kind=1}", "kind is"),
-            ("{x=1, y=2, z=3, colour='purple'}", "colour is"),
+            ("{x=1, y=2, z=3, colour='bad colour!'}", "colour is"),
             ("{x=1, y=2, z=3, colour=true}", "colour is"),
             ("{x=1, y=2, z=3, scale=0}", "scale is a number"),
             ("{x=1, y=2, z=3, scale=11}", "scale is a number"),
@@ -3683,7 +3691,7 @@ mod input_tests {
         let shared = Rc::new(RefCell::new(Shared::default()));
         let vm = marker_vm("shop", &shared, true);
         for _ in 0..3 {
-            let e = fails(&vm, "marker.set('a', {x=1, y=2, z=3, colour='purple'})");
+            let e = fails(&vm, "marker.set('a', {x=1, y=2, z=3, colour='bad colour!'})");
             assert!(e.contains("colour is"), "{e}");
             let e = fails(&vm, "marker.set('', {x=1, y=2, z=3})");
             assert!(e.contains("id is a text"), "{e}");

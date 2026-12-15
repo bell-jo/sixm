@@ -25,7 +25,7 @@ const SCALE: std::ops::RangeInclusive<f32> = 0.1..=10.0;
 /// down past `KEEP_WITHIN`: the gap keeps one on the edge from flickering.
 const SHOW_WITHIN: f32 = 75.0;
 const KEEP_WITHIN: f32 = 90.0;
-/// The game's own markers alive at once (the nearest), and made in one frame.
+/// The game's own markers alive at once, and requests per frame.
 const LIVE_AT_MOST: usize = 16;
 const MAKE_PER_FRAME: usize = 4;
 /// A marker nearer than the farthest one alive by this many metres takes its
@@ -78,6 +78,7 @@ impl IdRef<'_> {
 pub(crate) enum Shape {
     Cylinder,
     Chevron,
+    PinkCylinder,
 }
 
 impl Shape {
@@ -85,6 +86,7 @@ impl Shape {
         match s {
             "cylinder" => Some(Shape::Cylinder),
             "chevron" => Some(Shape::Chevron),
+            "pink_cylinder" => Some(Shape::PinkCylinder),
             _ => None,
         }
     }
@@ -92,6 +94,7 @@ impl Shape {
         match self {
             Shape::Cylinder => sm::MODEL_CYLINDER,
             Shape::Chevron => sm::MODEL_CHEVRON,
+            Shape::PinkCylinder => sm::MODEL_CYLINDER_PINK,
         }
     }
 }
@@ -104,6 +107,7 @@ pub(crate) enum Colour {
     Green,
     Yellow,
     White,
+    Named(u32),
 }
 
 impl Colour {
@@ -114,17 +118,28 @@ impl Colour {
             "green" => Some(Colour::Green),
             "yellow" => Some(Colour::Yellow),
             "white" => Some(Colour::White),
+            s if !s.is_empty() && s.len() <= 64
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
+                let n = s.to_ascii_lowercase();
+                Some(Colour::Named(if n.starts_with("color_") {
+                    sm::joaat(&n)
+                } else {
+                    sm::joaat(&format!("color_{n}"))
+                }))
+            }
             _ => None,
         }
     }
-    fn name(self) -> &'static str {
-        match self {
+    fn hash(self) -> u32 {
+        sm::joaat(match self {
             Colour::Red => "color_red",
             Colour::Blue => "color_blue",
             Colour::Green => "color_green",
             Colour::Yellow => "color_yellow",
             Colour::White => "color_white",
-        }
+            Colour::Named(id) => return id,
+        })
     }
 }
 
@@ -136,6 +151,8 @@ pub(crate) struct Spec {
     pub shape: Shape,
     pub colour: Colour,
     pub scale: f32,
+    pub rotation: [f32; 3],
+    pub alpha: f32,
 }
 
 impl Spec {
@@ -167,14 +184,28 @@ impl Spec {
             shape,
             colour,
             scale: scale as f32,
+            rotation: [0.0; 3],
+            alpha: 1.0,
         })
+    }
+
+    pub(crate) fn styling(mut self, rotation: [f64; 3], alpha: f64) -> Result<Self, String> {
+        if !rotation.iter().all(|a| a.is_finite()) || !(0.0..=1.0).contains(&alpha) {
+            return Err("marker.set: rotation must be finite degrees and alpha between 0 and 1".into());
+        }
+        self.rotation = rotation.map(|a| a.rem_euclid(360.0) as f32);
+        self.alpha = alpha as f32;
+        Ok(self)
     }
 
     /// The game's marker object for this spec.
     fn desc(&self) -> sm::Desc {
         let at = larp_mod_api::Vector3::new(self.at[0], self.at[1], self.at[2]);
-        let mut d = sm::model_desc(self.shape.model(), at, [0.0; 3]);
-        d.uint(0x28, sm::joaat(self.colour.name()));
+        let mut d = sm::model_desc(self.shape.model(), at, self.rotation);
+        if self.shape != Shape::PinkCylinder || self.colour != Colour::Red {
+            d.uint(0x28, self.colour.hash());
+        }
+        d.float(0x58, self.alpha);
         d.vec4(0x48, [self.scale, self.scale, self.scale, 1.0]);
         d
     }
@@ -324,8 +355,8 @@ pub(crate) struct Markers {
     live: Vec<Live>,
     /// Markers wanted and not alive, nearest first: the frame's scratch.
     near: Vec<(f32, usize, usize)>,
-    /// Frames left before a marker the game refused is asked for again.
-    wait: u32,
+    /// Backoff by resource, id and unchanged spec; bounded by Wanted.
+    retry: Vec<(String, Id, Spec, u32)>,
     refused: u32,
 }
 
@@ -350,6 +381,10 @@ impl Markers {
         hidden: bool,
         engine: &mut impl Backend,
     ) {
+        self.retry.retain_mut(|(owner, id, spec, wait)| {
+            *wait = wait.saturating_sub(1);
+            *wait > 0 && wanted.find(owner, id) == Some(spec)
+        });
         if self.live.is_empty() && (hidden || wanted.len() == 0) {
             return;
         }
@@ -363,42 +398,54 @@ impl Markers {
             }
             kept
         });
-        self.wait = self.wait.saturating_sub(1);
-        let (Some(player), false, 0) = (player, hidden, self.wait) else {
+        let (Some(player), false) = (player, hidden) else {
             return;
         };
         let show2 = SHOW_WITHIN * SHOW_WITHIN;
         self.near.clear();
         for (o, (owner, id, spec)) in wanted.all().enumerate() {
             let d = d2(player, spec.at);
-            if d <= show2 && !self.live.iter().any(|l| l.owner == owner && l.id == *id) {
-                self.near.push((d, o, 0));
+            if d <= show2 && !self.live.iter().any(|l| l.owner == owner && l.id == *id)
+                && !self.retry.iter().any(|(o, i, ..)| o == owner && i == id)
+            {
+                let held = self.live.iter().filter(|l| l.owner == owner).count();
+                self.near.push((d, o, held));
             }
         }
-        self.near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.near.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.total_cmp(&b.0)));
         let mut made = 0;
         for k in 0..self.near.len() {
             if made == MAKE_PER_FRAME {
                 break;
             }
             let (d, o, _) = self.near[k];
-            if self.live.len() >= LIVE_AT_MOST {
-                // All in use: only a clearly nearer one takes the farthest's place.
-                let far = (0..self.live.len())
-                    .max_by(|a, b| {
-                        d2(player, self.live[*a].spec.at)
-                            .total_cmp(&d2(player, self.live[*b].spec.at))
-                    })
-                    .expect("live is full");
-                let far_d = d2(player, self.live[far].spec.at).sqrt();
-                if d.sqrt() + SWAP_GAIN > far_d {
-                    break;
-                }
-                engine.remove(self.live.swap_remove(far).handle);
-            }
             let Some((owner, id, spec)) = wanted.all().nth(o) else {
                 break;
             };
+            if self.live.len() >= LIVE_AT_MOST {
+                let held = self.live.iter().filter(|l| l.owner == owner).count();
+                // Prefer a share for a new/underserved resource, without
+                // moving the nearest quota between equally served owners.
+                let crowded = (0..self.live.len()).filter_map(|i| {
+                    let l = &self.live[i];
+                    let others = self.live.iter().filter(|other| other.owner == l.owner).count();
+                    (others > held + 1).then_some((i, others, d2(player, l.spec.at)))
+                }).max_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
+                let replace = crowded.map(|(i, ..)| i).or_else(|| {
+                    // Nearest with hysteresis within this owner's share.
+                    // If there are more owners than live slots, the
+                    // genuinely nearer unrepresented owner can replace one.
+                    self.live.iter().enumerate()
+                        .filter(|(_, l)| l.owner == owner || held == 0)
+                        .filter(|(_, l)| d.sqrt() + SWAP_GAIN <= d2(player, l.spec.at).sqrt())
+                        .max_by(|(_, a), (_, b)| d2(player, a.spec.at).total_cmp(&d2(player, b.spec.at)))
+                        .map(|(i, _)| i)
+                });
+                let Some(replace) = replace else { continue };
+                engine.remove(self.live.swap_remove(replace).handle);
+            }
+            // Failed native requests count towards the same frame budget.
+            made += 1;
             match engine.make(spec) {
                 Some(handle) => {
                     self.live.push(Live {
@@ -407,12 +454,10 @@ impl Markers {
                         spec: *spec,
                         handle,
                     });
-                    made += 1;
                 }
                 None => {
                     self.refused = self.refused.saturating_add(1);
-                    self.wait = REFUSED_WAIT;
-                    break;
+                    self.retry.push((owner.to_owned(), id.clone(), *spec, REFUSED_WAIT));
                 }
             }
         }
@@ -427,7 +472,7 @@ impl Markers {
         for l in self.live.drain(..) {
             engine.remove(l.handle);
         }
-        self.wait = 0;
+        self.retry.clear();
     }
 
     /// Frame step on the real game.
@@ -514,11 +559,12 @@ pub(crate) mod tests {
         made: u32,
         removed: Vec<i32>,
         refuse: bool,
+        refuse_chevron: bool,
     }
 
     impl Backend for Game {
-        fn make(&mut self, _: &Spec) -> Option<i32> {
-            if self.refuse {
+        fn make(&mut self, spec: &Spec) -> Option<i32> {
+            if self.refuse || (self.refuse_chevron && spec.shape == Shape::Chevron) {
                 return None;
             }
             self.made += 1;
@@ -536,6 +582,8 @@ pub(crate) mod tests {
             shape: Shape::Cylinder,
             colour: Colour::Red,
             scale: 1.0,
+            rotation: [0.0; 3],
+            alpha: 1.0,
         }
     }
 
@@ -840,6 +888,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_refused_chevron_does_not_hold_up_other_resources() {
+        let (mut w, mut m, mut g) = (Wanted::default(), Markers::default(), Game::default());
+        let mut refused = spec(0.0);
+        refused.shape = Shape::Chevron;
+        w.set("a", name("refused"), refused).unwrap();
+        w.set("b", name("cylinder"), spec(1.0)).unwrap();
+        g.refuse_chevron = true;
+        m.tick(&w, HERE, false, &mut g);
+        assert_eq!((m.refused, m.alive()), (1, 1));
+        assert_eq!(m.live[0].owner, "b");
+        m.tick(&w, HERE, false, &mut g);
+        assert_eq!((m.refused, m.alive()), (1, 1));
+    }
+
+    #[test]
+    fn a_full_nearby_resource_makes_room_for_a_second() {
+        let (mut w, mut m, mut g) = (Wanted::default(), Markers::default(), Game::default());
+        for i in 0..16 {
+            w.set("a", IdRef::Num(i), spec(i as f32)).unwrap();
+        }
+        for _ in 0..4 {
+            m.tick(&w, HERE, false, &mut g);
+        }
+        assert_eq!(m.alive(), 16);
+        w.set("b", name("one"), spec(50.0)).unwrap();
+        m.tick(&w, HERE, false, &mut g);
+        assert_eq!(m.alive(), 16);
+        assert!(m.live.iter().any(|l| l.owner == "b"));
+    }
+
+    #[test]
     fn a_spec_refuses_what_is_not_a_place_or_a_size() {
         let ok = |at, scale| Spec::new(at, Shape::Cylinder, Colour::Red, scale);
         assert!(ok([1.0, 2.0, 3.0], 1.0).is_ok());
@@ -858,6 +937,8 @@ pub(crate) mod tests {
             shape: Shape::Chevron,
             colour: Colour::Blue,
             scale: 2.5,
+            rotation: [1.0, 2.0, 3.0],
+            alpha: 0.4,
         };
         let d = s.desc();
         let f = |at: usize| f32::from_le_bytes(d.bytes()[at..at + 4].try_into().unwrap());
@@ -865,6 +946,7 @@ pub(crate) mod tests {
         assert_eq!(u(0x08), sm::MODEL_CHEVRON);
         assert_eq!((f(0x18), f(0x1C), f(0x20)), (1.0, 2.0, 3.0));
         assert_eq!(u(0x28), sm::joaat("color_blue"));
+        assert_eq!((f(0x38), f(0x3C), f(0x40), f(0x58)), (1.0, 2.0, 3.0, 0.4));
         assert_eq!((f(0x48), f(0x4C), f(0x50), f(0x54)), (2.5, 2.5, 2.5, 1.0));
         let c = Spec {
             shape: Shape::Cylinder,
@@ -888,10 +970,11 @@ pub(crate) mod tests {
             ("white", Colour::White),
         ] {
             assert_eq!(Colour::parse(n), Some(c));
-            assert_eq!(sm::joaat(c.name()), sm::joaat(&format!("color_{n}")));
+            assert_eq!(c.hash(), sm::joaat(&format!("color_{n}")));
         }
-        assert_eq!(Colour::parse("purple"), None);
-        assert_eq!(Colour::parse("Red"), None);
+        assert_eq!(Colour::parse("orange").map(Colour::hash), Some(sm::joaat("color_orange")));
+        assert_eq!(Colour::parse("not orange"), None);
+        assert_eq!(Colour::parse("Red").map(Colour::hash), Some(Colour::Red.hash()));
         assert_eq!(Shape::parse("cylinder"), Some(Shape::Cylinder));
         assert_eq!(Shape::parse("chevron"), Some(Shape::Chevron));
         assert_eq!(Shape::parse("ring"), None);
