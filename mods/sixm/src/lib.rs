@@ -36,6 +36,7 @@ mod code_patch;
 mod native_guards;
 mod limp_guard;
 mod native_task_order;
+mod car_doors;
 mod damage;
 mod discord;
 mod paint_factory;
