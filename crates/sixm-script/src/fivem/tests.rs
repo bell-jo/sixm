@@ -57,7 +57,7 @@ fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>)
         })
         .unwrap();
         vm.function("", "players", |lua, ()| to_lua(lua, &json!([{"id": 3, "name": "p"}]))).unwrap();
-        vm.function("", "player", |lua, id: u32| to_lua(lua, &if id == 3 { json!({"id": 3, "name": "p", "key": "ab", "pos": {"x": 1, "y": 2, "z": 3}}) } else { Json::Null })).unwrap();
+        vm.function("", "player", |lua, id: u32| to_lua(lua, &if id == 3 { json!({"id": 3, "name": "p", "key": "ab", "ping": 48, "pos": {"x": 1, "y": 2, "z": 3}}) } else { Json::Null })).unwrap();
         vm.function("", "is_admin", |_, id: i64| Ok(id == 3)).unwrap();
         vm.function("", "kick", |_, _: Value| Ok(true)).unwrap();
         vm.set("SERVER", true).unwrap();
@@ -203,6 +203,13 @@ fn nested_events_keep_their_own_cancellation() {
         assert_eq!(vm.eval("return resumed").unwrap(), json!(true));
         vm.load_fivem("clean.lua", "assert(TriggerEvent('clean') and not WasEventCanceled())").unwrap();
     }
+}
+
+#[test]
+fn get_player_ping_is_the_players_ping() {
+    let (vm, _said) = vm(true, &Info::default());
+    vm.load_fivem("ping.lua", "known, by_text, stranger = GetPlayerPing(3), GetPlayerPing('3'), GetPlayerPing(9)").unwrap();
+    assert_eq!(vm.eval("return {known, by_text, stranger}").unwrap(), json!([48, 48, 0]), "nil is 0, as FiveM");
 }
 
 #[test]

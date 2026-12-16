@@ -50,7 +50,7 @@ Before you start, some scripts won't work whatever you do:
 | Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
-Some answers are fixed: `GetPlayerPing` is 0, `GetPlayerEndpoint` is empty, a
+Some answers are fixed: `GetPlayerEndpoint` is empty, a
 car's plate is empty and `GetConvar` gives back your default. `DrawText` does
 nothing: use a page or a notice.
 
