@@ -260,6 +260,7 @@ fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Opti
 static MOVED: std::sync::Mutex<Vec<(Guid, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
 fn moved(entity: Guid) {
+    note_write(entity);
     let now = std::time::Instant::now();
     let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
     moved.retain(|(g, at)| *g != entity && now.saturating_duration_since(*at) < std::time::Duration::from_secs(1));
@@ -800,8 +801,36 @@ pub fn velocity_read(m: &Mod, entity: Guid) -> Option<Vector3> {
     m.call(n::GET_ENTITY_VELOCITY, &Args::new().guid(entity).int(0)).map(|r| r.vector()).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
 }
 
+/// A count of the times SixM moved things or set their velocity, and for each
+/// of the last few things which count was theirs: a stamp that differs from the
+/// one read before says SixM wrote that thing since (`car_tune`'s grip trim
+/// drops its reading of a car then, since the velocity jumped by SixM's hand).
+static WRITES: std::sync::Mutex<(u64, Vec<(Guid, u64)>)> = std::sync::Mutex::new((0, Vec::new()));
+
+/// How many things are kept in [`WRITES`].
+const WRITES_KEPT: usize = 128;
+
+fn note_write(entity: Guid) {
+    let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    w.0 += 1;
+    let stamp = w.0;
+    w.1.retain(|(g, _)| *g != entity);
+    if w.1.len() >= WRITES_KEPT {
+        w.1.remove(0);
+    }
+    w.1.push((entity, stamp));
+}
+
+/// The stamp of the last time SixM moved `entity` or set its velocity (0 when
+/// not lately): compare it with an earlier read.
+pub fn write_stamp(entity: Guid) -> u64 {
+    let w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    w.1.iter().find(|(g, _)| *g == entity).map_or(0, |(_, s)| *s)
+}
+
 /// True means the native dispatch ran, not that the physics body moved.
 pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) -> bool {
+    note_write(entity);
     m.call(n::SET_ENTITY_VELOCITY, &Args::new().guid(entity).vector(v)).is_some()
 }
 
