@@ -3544,7 +3544,9 @@ const STREET_REACH: f64 = 100.0;
 /// `car.repair()` and `car.flip()` for the car you drive, and `car.health()`
 /// for the car you are in. A call that cannot be done answers false and why.
 /// No request is kept, so nothing is given back when the resource stops or
-/// fails to start.
+/// fails to start. `car.unlock_keys()` and `car.lock_keys()` too, by the same
+/// rules (see `car_keys`): they keep only the clears after an unlock, which
+/// go when the resource stops.
 fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
     let act = |action: &'static str| {
         let (shared, m) = (shared.clone(), m.clone());
@@ -3560,6 +3562,29 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
     };
     vm.function("car", "repair", act("fix"))?;
     vm.function("car", "flip", act("flip"))?;
+    // The game's key lock on the car we drive, by `car.repair`'s rules for
+    // whose car it is. Nothing is held but the two clears after an unlock,
+    // which go when the resource stops.
+    {
+        let (shared, m, owner) = (shared.clone(), m.clone(), vm.name().to_owned());
+        vm.function("car", "unlock_keys", move |_, ()| {
+            let sh = shared.borrow();
+            Ok(match crate::car_keys::unlock_keys(&m, sh.view.as_ref(), &owner) {
+                Ok(()) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
+    }
+    {
+        let (shared, m) = (shared.clone(), m.clone());
+        vm.function("car", "lock_keys", move |_, ()| {
+            let sh = shared.borrow();
+            Ok(match crate::car_keys::lock_keys(&m, sh.view.as_ref()) {
+                Ok(()) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
+    }
     let mm = m.clone();
     vm.function("car", "clear_street", move |_, (radius, at): (f64, Option<Table>)| {
         if !(1.0..=STREET_REACH).contains(&radius) {
@@ -3881,8 +3906,8 @@ fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
 /// false when we do not drive a car or a race has it. A resource's hold goes
 /// when it stops, and when we leave the driver's seat. `car.lights()` reads
 /// the car's lights, or nil. Both are cheap to call every frame.
-/// `car.key_locked()`, `car.unlock_keys()` and `car.lock_keys()` are the
-/// game's key lock on the car we are in (see `car_keys`).
+/// `car.key_locked()` reads the game's key lock on the car we are in (see
+/// `car_keys`); `car_functions` has the calls that change it.
 fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
     let (mm, owner) = (m.clone(), vm.name().to_owned());
     vm.function("car", "lights", move |lua, opts: Option<Table>| {
@@ -3918,24 +3943,9 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         };
         Ok(crate::car_lights::ask_engine(&mm, &owner, on))
     })?;
-    // The game's key lock on the car we are in. Nothing is held but the two
-    // clears after an unlock, which go when the resource stops.
+    // The game's key lock on the car we are in, read from any seat.
     let mm = m.clone();
-    vm.function("car", "key_locked", move |_, ()| Ok(crate::car_keys::locked(&mm)))?;
-    let (mm, owner) = (m.clone(), vm.name().to_owned());
-    vm.function("car", "unlock_keys", move |_, ()| {
-        Ok(match crate::car_keys::unlock_keys(&mm, &owner) {
-            Ok(()) => (true, None),
-            Err(why) => (false, Some(why)),
-        })
-    })?;
-    let mm = m.clone();
-    vm.function("car", "lock_keys", move |_, ()| {
-        Ok(match crate::car_keys::lock_keys(&mm) {
-            Ok(()) => (true, None),
-            Err(why) => (false, Some(why)),
-        })
-    })
+    vm.function("car", "key_locked", move |_, ()| Ok(crate::car_keys::locked(&mm)))
 }
 
 fn indicator_name(mode: crate::vehicle_lights::IndicatorMode) -> &'static str {

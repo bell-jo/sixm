@@ -4252,25 +4252,26 @@ pub mod vehicle {
     pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: u64 = 0x23e82748bcee97b8;
     /// `bool _VEHICLE_IS_KEY_LOCKED(Vehicle vehicle)`
     ///
-    /// Whether the car's key lock is on: bit 12 or bit 13 of one flag byte (see _SET_VEHICLE_NEEDS_KEYS and
-    /// _SET_VEHICLE_NEVER_UNLOCKS). The name is a community guess for this hash. Not yet called through
-    /// SixM's car.key_locked in the game.
+    /// title+0x4a96d60. Whether the car's key lock is on: bit 12 or bit 13 of one flag word (see
+    /// _SET_VEHICLE_NEEDS_KEYS and _SET_VEHICLE_NEVER_UNLOCKS). The name is a community guess for this
+    /// hash. Not yet called through SixM's car.key_locked in the game.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
     pub const _VEHICLE_IS_KEY_LOCKED: u64 = 0x4ed3fb8c7eaa94af;
     /// `void _SET_VEHICLE_NEEDS_KEYS(Vehicle vehicle, bool toggle)`
     ///
-    /// Sets bit 13 of the car's key lock flag byte. A modern car with it set shows the game's key offer and
-    /// will not start; the game clears it on a car that has run. The name is a community guess for this
-    /// hash. Not yet called through SixM's car.unlock_keys and car.lock_keys in the game.
+    /// title+0x4a93ea0. Sets bit 13 of the car's key lock flag word. A modern car with it set shows the
+    /// game's key offer and will not start; the game clears it on a car that has run. The name is a
+    /// community guess for this hash. Not yet called through SixM's car.unlock_keys and car.lock_keys in
+    /// the game.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
     pub const _SET_VEHICLE_NEEDS_KEYS: u64 = 0xe0ef4ffb6a7c23c7;
     /// `void _SET_VEHICLE_NEVER_UNLOCKS(Vehicle vehicle, bool toggle)`
     ///
-    /// Sets bit 12 of the car's key lock flag byte. With it set the lock holds on a car that has run. The
-    /// name is a community guess for this hash. Not yet called through SixM's car.unlock_keys and
-    /// car.lock_keys in the game.
+    /// title+0x4a93f00. Sets bit 12 of the car's key lock flag word. With it set the lock holds on a car
+    /// that has run. The name is a community guess for this hash. Not yet called through SixM's
+    /// car.unlock_keys and car.lock_keys in the game.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
     pub const _SET_VEHICLE_NEVER_UNLOCKS: u64 = 0xef7185cf3b34c7c6;
