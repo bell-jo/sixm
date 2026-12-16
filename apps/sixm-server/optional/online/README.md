@@ -60,8 +60,10 @@ No host files are removed. Do not commit or publish server data.
   not verified in-game. Coordinates adapted from [GTA VI Landmarks Data](https://map.gtadb.org)
   by gtadb.org and contributors, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
   Heights are display placeholders only.
-- /level, /daily (UTC), /top. Rank uses the existing progress curve so old
+- /level, /daily (UTC), /top, /rank (shows the rank bar). Rank uses the existing progress curve so old
   levels survive. RP and XP are the same total. Tune PROGRESS in config.luau.
+- The player list (backtick) shows each player's level next to their name. The roster
+  resource asks `level` every 5 s and sends what changed to everyone, one message per check.
 
 ## Server API and events
 
