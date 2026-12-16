@@ -1,4 +1,4 @@
-//! `car.tune` and `car.tune_get`: the power and the top speed of the car the
+//! `car.tune` and `car.tuned`: the power and the top speed of the car the
 //! player drives.
 //!
 //! A script sets a tune once; this module keeps it on while the player drives
@@ -6,6 +6,11 @@
 //! per car (`SET_VEHICLE_CHEAT_POWER_INCREASE`, `MODIFY_VEHICLE_TOP_SPEED`), and the
 //! car's physics run in the game of the player driving it, so nothing goes on
 //! the wire: everyone else sees the stronger car through the normal updates.
+//!
+//! Only road cars (quads too) and motorbikes are tuned ([`powered`]): those
+//! two were tried in the game. The power function writes the vehicle's control
+//! part, and what it does to a boat, an aircraft, a bicycle or a train was
+//! never tried, so they are left alone.
 //!
 //! [`step`] is the whole decision, without the game: given the car driven now
 //! (if any) and the tune wanted, it says which calls to make. With no tune set
@@ -19,7 +24,8 @@ use larp_mod_api::{Args, Guid, Mod, game, natives as n};
 use larp_net::View;
 use mlua::Value;
 
-use crate::{damage, objects, ride, world};
+use crate::carinput::VehicleClass;
+use crate::{carinput, damage, objects, ride, world};
 
 /// What a script may ask for, as a multiple of the car's own power.
 pub const POWER_MIN: f32 = 0.5;
@@ -41,8 +47,16 @@ pub const NORMAL_TOP: f32 = 0.0;
 /// drops what it was given (a car re-created, a value reset on a mod change).
 pub const REAPPLY: Duration = Duration::from_secs(1);
 
+/// A class that is not one a tune goes on is read again this often: it may
+/// have been read while the player was still getting in, or not been readable
+/// for a moment.
+pub const CLASS_AGAIN: Duration = Duration::from_secs(1);
+
 const HELP: &str =
     "car.tune: use car.tune({power = 0.5 to 3.0, top = -50 to 100}), or car.tune(nil) to clear";
+
+/// Why power and top speed are not put on the vehicle driven now.
+pub const POWER_ROAD_ONLY: &str = "power and top: road cars and motorbikes only";
 
 /// A tune, each field optional. `power` is a multiple (1.0 normal), `top` a
 /// relative percent (0 normal). Always inside the ranges above.
@@ -162,11 +176,89 @@ pub fn step(state: &mut State, car: Option<Guid>, want: Tune, now: Instant) -> V
     calls
 }
 
+/// Whether power and top speed go on a vehicle of `class`: a road car (quads
+/// too) or a motorbike, the two tried in the game. A class not known (yet) is
+/// left alone like a boat: nothing is called until it is known.
+pub fn powered(class: Option<VehicleClass>) -> bool {
+    class.is_some_and(VehicleClass::is_road_or_bike)
+}
+
+/// Why a tune's power and top speed do not go on a vehicle of `class`, or none
+/// when they do or the class is not known yet.
+pub fn power_refusal(class: Option<VehicleClass>) -> Option<&'static str> {
+    class.filter(|c| !c.is_road_or_bike()).map(|_| POWER_ROAD_ONLY)
+}
+
+/// The class of the car driven, as last read, and when.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Kind {
+    car: Option<Guid>,
+    class: Option<VehicleClass>,
+    read: Option<Instant>,
+}
+
+/// The class of `car`, with `read` asking the game. A road car or a motorbike
+/// is read once (a car does not change class); anything else, or a class that
+/// could not be read, is read again each [`CLASS_AGAIN`], so a car read as
+/// gone while the player got in is not left untuned for good.
+pub fn kind(k: &mut Kind, car: Guid, now: Instant, read: impl FnOnce(Guid) -> Option<VehicleClass>) -> Option<VehicleClass> {
+    if k.car != Some(car) {
+        *k = Kind {
+            car: Some(car),
+            ..Kind::default()
+        };
+    }
+    let fresh = k.read.is_some_and(|at| now.saturating_duration_since(at) < CLASS_AGAIN);
+    if !powered(k.class) && !fresh {
+        k.class = read(car);
+        k.read = Some(now);
+    }
+    k.class
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The class the game would give the car driven, when a test sets it.
+    static FAKE: std::cell::Cell<Option<Option<VehicleClass>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test says what class the game would give the car driven.
+#[cfg(test)]
+pub fn fake_class(class: Option<VehicleClass>) {
+    FAKE.set(Some(class));
+}
+
+/// The class of `car`, from the game.
+fn class_of(car: Guid) -> Option<VehicleClass> {
+    #[cfg(test)]
+    if let Some(class) = FAKE.get() {
+        return class;
+    }
+    carinput::vehicle_class(car)
+}
+
+/// The class of `car` now, read again only as [`kind`] says.
+fn class_now(car: Guid, now: Instant) -> Option<VehicleClass> {
+    KIND.with_borrow_mut(|k| kind(k, car, now, class_of))
+}
+
+/// Why `tune`'s power and top speed do not go on the vehicle the player drives
+/// now, or none (they do, the tune has neither, or no vehicle is driven). The
+/// tune is kept either way and goes on the next road car or motorbike.
+pub fn refusal(m: &Mod, view: Option<&View>, tune: Tune) -> Option<&'static str> {
+    if tune.power.is_none() && tune.top.is_none() {
+        return None;
+    }
+    let car = driven(m, view)?;
+    power_refusal(class_now(car, Instant::now()))
+}
+
 thread_local! {
     /// Each resource's tune, oldest first: for each field the newest one
     /// that sets it wins.
     static HELD: RefCell<Vec<(String, Tune)>> = const { RefCell::new(Vec::new()) };
     static STATE: RefCell<State> = RefCell::new(State::default());
+    static KIND: RefCell<Kind> = RefCell::new(Kind::default());
 }
 
 /// `owner`'s tune is `tune`; an empty one gives it up.
@@ -228,7 +320,9 @@ pub fn tick(m: &Mod, view: Option<&View>, now: Instant) {
     if want.is_empty() && idle {
         return;
     }
-    let car = driven(m, view);
+    // A boat, an aircraft, a bicycle, a train or a class not known yet counts
+    // as no car: nothing goes on it.
+    let car = driven(m, view).filter(|car| powered(class_now(*car, now)));
     for call in STATE.with_borrow_mut(|s| step(s, car, want, now)) {
         make(m, call);
     }
@@ -241,12 +335,15 @@ pub fn clear(m: &Mod) {
     for call in calls {
         make(m, call);
     }
+    KIND.with_borrow_mut(|k| *k = Kind::default());
 }
 
 #[cfg(test)]
 pub fn forget() {
     HELD.with_borrow_mut(Vec::clear);
     STATE.with_borrow_mut(|s| *s = State::default());
+    KIND.with_borrow_mut(|k| *k = Kind::default());
+    FAKE.set(None);
 }
 
 #[cfg(test)]
@@ -378,6 +475,51 @@ mod tests {
             vec![Call::Power(A, 0.0), Call::Top(A, 0.0)]
         );
         assert!(step(&mut s, Some(A), Tune::default(), ms(t0, 2000)).is_empty());
+    }
+
+    #[test]
+    fn only_road_cars_and_motorbikes_are_powered() {
+        use VehicleClass::*;
+        for class in [Road, Bike] {
+            assert!(powered(Some(class)), "{class:?}");
+            assert_eq!(power_refusal(Some(class)), None);
+        }
+        for class in [Boat, Heli, Plane, Other] {
+            assert!(!powered(Some(class)), "{class:?}");
+            assert_eq!(power_refusal(Some(class)), Some(POWER_ROAD_ONLY));
+        }
+        // Not known yet: nothing goes on, and no reason is given for it.
+        assert!(!powered(None));
+        assert_eq!(power_refusal(None), None);
+    }
+
+    #[test]
+    fn a_class_is_read_once_for_a_road_car_and_each_second_otherwise() {
+        let (mut k, t0) = (Kind::default(), Instant::now());
+        let reads = std::cell::Cell::new(0);
+        let read = |class: Option<VehicleClass>| {
+            let reads = &reads;
+            move |_: Guid| {
+                reads.set(reads.get() + 1);
+                class
+            }
+        };
+        // Read as gone (Other) while getting in: read again a second later.
+        let other = Some(VehicleClass::Other);
+        assert_eq!(kind(&mut k, A, t0, read(other)), other);
+        assert_eq!(kind(&mut k, A, ms(t0, 500), read(other)), other);
+        assert_eq!(reads.get(), 1, "not again within the second");
+        let road = Some(VehicleClass::Road);
+        assert_eq!(kind(&mut k, A, ms(t0, 1000), read(road)), road);
+        assert_eq!(reads.get(), 2);
+        // A road car is not read again, however long.
+        assert_eq!(kind(&mut k, A, ms(t0, 60_000), read(None)), road);
+        assert_eq!(reads.get(), 2);
+        // Another car is read at once; one that could not be read is tried again.
+        assert_eq!(kind(&mut k, B, ms(t0, 60_016), read(None)), None);
+        assert_eq!(kind(&mut k, B, ms(t0, 60_032), read(road)), None);
+        assert_eq!(kind(&mut k, B, ms(t0, 61_016), read(Some(VehicleClass::Bike))), Some(VehicleClass::Bike));
+        assert_eq!(reads.get(), 4);
     }
 
     #[test]

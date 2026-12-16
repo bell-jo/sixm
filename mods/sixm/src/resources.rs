@@ -3583,7 +3583,7 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         })
     })?;
     car_door_functions(vm, shared, m)?;
-    car_tune_functions(vm)?;
+    car_tune_functions(vm, shared, m)?;
     {
         let (shared, m) = (shared.clone(), m.clone());
         // `car.fit(looks [, remove])`: true and how many items (removals and
@@ -3662,18 +3662,21 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
     })
 }
 
-/// `car.tune({power?, top?})` and `car.tune_get()`: the power and the top speed
+/// `car.tune({power?, top?})` and `car.tuned()`: the power and the top speed
 /// of the car you drive (see `car_tune`). The tune is kept while the resource
 /// runs and goes with it, so a resource that stops or fails to start leaves
-/// no car tuned (`Rt::stop`, `drop_claims`).
-fn car_tune_functions(vm: &Vm) -> Result<(), String> {
+/// no car tuned (`Rt::stop`, `drop_claims`). `car.tune` answers true, and why
+/// as a second value when the vehicle driven now is not one power and top
+/// speed go on (the tune is kept for the next road car or motorbike).
+fn car_tune_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
     let owner = vm.name().to_owned();
+    let (shared, m) = (shared.clone(), m.clone());
     vm.function("car", "tune", move |_, v: Value| {
         let tune = crate::car_tune::parse(&v).map_err(mlua::Error::runtime)?;
         crate::car_tune::set(&owner, tune);
-        Ok(true)
+        Ok((true, crate::car_tune::refusal(&m, shared.borrow().view.as_ref(), tune)))
     })?;
-    vm.function("car", "tune_get", |lua, ()| {
+    vm.function("car", "tuned", |lua, ()| {
         let t = crate::car_tune::wanted();
         if t.is_empty() {
             return Ok(None);
