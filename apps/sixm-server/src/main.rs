@@ -182,6 +182,9 @@ struct Args {
     /// Don't let a newer build update the default resources it ships (only missing files are written).
     #[arg(long)]
     no_update_resources: bool,
+    /// Config-only: reserved optional resource, never started implicitly.
+    #[arg(skip)]
+    online: bool,
     /// A player's public key (hex) that may run restricted commands; repeatable.
     #[arg(long)]
     admin: Vec<String>,
@@ -368,7 +371,7 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
     }
     if let Err(e) = public_address(args) { problems.push(e); }
     if let Err(e) = fluxer_options(args) { problems.push(e); }
-    problems.extend(resources::check_declarations(std::path::Path::new(&args.resources)));
+    problems.extend(resources::check_declarations(std::path::Path::new(&args.resources), args.online));
     problems
 }
 
@@ -506,12 +509,17 @@ fn main() {
             let mut admins = config::read_admins(&admins_path);
             admins.extend(args.admin.iter().map(|k| k.trim().to_lowercase()));
             let dir = std::path::PathBuf::from(&args.resources);
+            if args.online && !dir.exists() {
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    return stop(format!("resources: {e}"));
+                }
+            }
             if !dir.is_dir() {
                 println!("{} no resources folder `{}`: no chat or anything else (`sixm-server init` writes the default ones)", stamp(), dir.display());
             } else {
                 // A newer build brings its default resources up to date
                 // before they start (the Docker entrypoint's init did already).
-                restart::resources_at(&dir);
+                restart::resources_at(&dir, args.online);
                 match bundled::update(&dir, larp_net::BUILD, config::bundled_files(), bundled::HISTORY, !args.no_update_resources, bundled::When::Start) {
                     Ok(r) => {
                         if let Some(said) = r.summary(&dir, larp_net::BUILD) {
@@ -519,6 +527,16 @@ fn main() {
                         }
                     }
                     Err(e) => println!("{} resources: the default resources were not all updated: {e}", stamp()),
+                }
+                if args.online {
+                    match bundled::update(&dir, larp_net::BUILD, config::ONLINE, bundled::OPTIONAL_HISTORY, !args.no_update_resources, bundled::When::Optional) {
+                        Ok(r) => {
+                            if let Some(said) = r.summary(&dir, larp_net::BUILD) {
+                                println!("{} {}", stamp(), said.replace("default resources", "optional resources").replace(".previous", ".optional/.previous"));
+                            }
+                        }
+                        Err(e) => return stop(format!("resources: optional online update failed: {e}")),
+                    }
                 }
             }
             let admins = Admins { keys: std::sync::Arc::new(std::sync::RwLock::new(admins)), file: admins_path };
@@ -532,7 +550,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer, console) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, args.online), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer, console) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -964,7 +982,7 @@ fn serve(
     (site, mut to): (String, ToList),
     (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
-    (resource_dir, admins, admin_tag): (std::path::PathBuf, Admins, config::AdminTag),
+    (resource_dir, admins, admin_tag, online): (std::path::PathBuf, Admins, config::AdminTag, bool),
     own_peds: bool,
     held: bool,
     (wanted, compact_voice, idle): (bool, bool, bool),
@@ -1033,6 +1051,7 @@ fn serve(
             resource_dir.clone(),
             admins.keys.clone(),
             admin_tag.clone(),
+            online,
             |line| println!("{} {line}", stamp()),
         );
         let port = server.addr.port();
@@ -1070,6 +1089,7 @@ fn serve(
         // On the list: a heartbeat now and every 30 s (a request of its own,
         // off the server's threads).
         let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
+        let mut last_beat: Option<tokio::time::Instant> = None;
         let mut weather_beat = tokio::time::interval(Duration::from_secs(15));
         let mut console = true;
         // Typed lines, read on a thread of their own (stdin blocks).
@@ -1137,11 +1157,17 @@ fn serve(
                     }
                 }
                 Some(r) = openings.recv() => {
+                    // What is listed changes with the first answer, or another
+                    // port; a router that keeps refusing (a server with none,
+                    // asked every minute) changes nothing.
+                    let (first, port) = (reach.waiting(), reach.outside_port());
                     if let Some(said) = reach.answered(r) {
                         println!("{} {said}", stamp());
                     }
                     near_beat.reset_immediately();
-                    beats.reset_immediately();
+                    if first || reach.outside_port() != port {
+                        beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
+                    }
                 }
                 _ = weather_beat.tick() => {
                     if let Some((name, w)) = weather::beat(&server.handle()) {
@@ -1149,6 +1175,7 @@ fn serve(
                     }
                 }
                 _ = beats.tick(), if reach.on_list() && !reach.waiting() => {
+                    last_beat = Some(tokio::time::Instant::now());
                     for (to, last, mode) in &mut entries {
                         let mut listing = entry(to, *mode);
                         // Seen on the list before it goes.
@@ -1208,7 +1235,7 @@ fn serve(
                                     entries.iter_mut().for_each(|(_, last, _)| *last = None);
                                     let said = reach.set(w);
                                     near_beat.reset_immediately();
-                                    beats.reset_immediately();
+                                    beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
                                     match config::save(&config_path, w, None) {
                                         Ok(()) => said,
                                         Err(e) => format!("{said}\n(until it stops; not saved: {e})"),
@@ -1229,7 +1256,7 @@ fn serve(
                                             }
                                         });
                                     }
-                                    beats.reset_immediately();
+                                    beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
                                     tell_everyone("The restart is called off.");
                                     String::new()
                                 }
@@ -1246,7 +1273,7 @@ fn serve(
                                     let update = tokio::task::spawn_blocking(|| restart::prepare(larp_net::BUILD));
                                     restarting = Some(restart::Pending { at: Instant::now() + wait, told: None, update: Some(update), waiting_said: false });
                                     restart_beat.reset_immediately();
-                                    beats.reset_immediately();
+                                    beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
                                     format!("restarting {}, on the latest release if it is newer than build {} (restart cancel: not at all)", restart::wait_words(wait.as_secs()), larp_net::BUILD)
                                 }
                             },
@@ -1329,6 +1356,13 @@ fn restart_words(line: &str, resources: &std::path::Path) -> Option<restart::Ask
 
 /// Each entry, what the list last said of it, and whose players it counts.
 type Entry = (std::sync::Arc<ToList>, Option<String>, Option<bool>);
+
+/// When a heartbeat wanted now may go: at once, or as soon as the list takes
+/// one after the `last` ([`larp_net::list::HEARTBEAT_GAP`]); sooner, it is
+/// refused and the server shows as not listed until the next.
+fn beat_at(last: Option<tokio::time::Instant>, now: tokio::time::Instant) -> tokio::time::Instant {
+    last.map_or(now, |t| (t + larp_net::list::HEARTBEAT_GAP).max(now))
+}
 
 async fn leave_list(site: &str, entries: &[Entry]) {
     for (to, ..) in entries {
@@ -2083,6 +2117,22 @@ fn bot(
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod beat_tests {
+    use super::*;
+
+    #[test]
+    fn a_heartbeat_wanted_now_waits_out_the_lists_gap() {
+        let now = tokio::time::Instant::now();
+        let gap = larp_net::list::HEARTBEAT_GAP;
+        assert_eq!(beat_at(None, now), now, "none sent yet: at once");
+        assert_eq!(beat_at(Some(now - gap * 2), now), now, "long ago: at once");
+        // Three seconds after the last: when the list takes one again.
+        assert_eq!(beat_at(Some(now - Duration::from_secs(3)), now), now - Duration::from_secs(3) + gap);
+        assert!(gap >= Duration::from_secs(10), "the list refuses one sooner than 10 s");
     }
 }
 

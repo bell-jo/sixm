@@ -5,6 +5,8 @@
 --   meet    a car meet at a spot an admin saved.
 --   bounty  the player with the most kills lately is marked on the map;
 --           whoever takes them down is named. Only when enough are on.
+--           Tells other resources: bounty:claimed(killer, kills) and
+--           bounty:survived(target, kills); this one pays nothing.
 --
 -- Off until an admin turns it on (/event on): it comes with every server.
 --
@@ -18,9 +20,6 @@ local BOUNTY_FOR = 300        -- s a bounty runs
 local BOUNTY_KILLS = 3        -- kills in KILL_WINDOW that make a bounty
 local KILL_WINDOW = 900       -- s
 local BOUNTY_PLAYERS = 3      -- players on, at least
--- Paid to whoever takes the target down (the jobs resource's wallet). A death
--- and its killer are what the victim's game says: a claim, so kept modest.
-local BOUNTY_REWARD, BOUNTY_PER_KILL = 250, 50
 local MAX_SPOTS = 20
 
 local every = store.get("every") or 20      -- minutes between events
@@ -125,9 +124,10 @@ on("player_died", function(p, death)
 	end
 	if current and current.kind == "bounty" and current.target == p.id then
 		if killer and killer ~= p.id and player(killer) then
-			local reward = BOUNTY_REWARD + BOUNTY_PER_KILL * (current.kills or 0)
-			finish(string.format("%s took down %s and claimed the $%d bounty!", name_of(killer), current.name, reward))
-			pcall(call, "jobs", "pay", killer, reward, "bounty on " .. current.name)
+			-- The victim's game reports the killer. This is a claim, not proof.
+			local kills = current.kills or 0
+			finish(string.format("%s took down %s and claimed the bounty!", name_of(killer), current.name))
+			emit("bounty:claimed", killer, kills)
 		else
 			finish(string.format("%s went down: the bounty is off.", current.name))
 		end
@@ -157,7 +157,10 @@ local function step()
 		end
 		if t >= current.ends then
 			if current.kind == "bounty" then
+				local target, n = current.target, current.kills or 0
 				finish(string.format("%s survived the bounty!", current.name))
+				-- Only someone still here, and alive: a death ends it before this.
+				if player(target) then emit("bounty:survived", target, n) end
 			else
 				finish(nil)
 			end

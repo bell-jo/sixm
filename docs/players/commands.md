@@ -57,18 +57,12 @@ scripts; running client scripts get the next chance, then the server.
 | `/car` | `[model]` | Request a shared car. Default `tulip` or use a nonzero hex model hash (up to 16 digits). One per player; wait three seconds between requests (admins don't wait). |
 | `/crew` | `create <name>`, `invite <id>`, `join <name>`, `leave` or `kick <id>` | Crews: crew-mates can't hurt each other and see each other on the map. |
 | `/c` | `<text>` | Talk to your crew. |
-| `/turf` | admins also `add <metres> <name>`, `remove <name>` | Who holds which turf. A crew takes one by holding it 60 s; it pays its members now and then. |
-| `/sprint` | `[join or leave]` | A quick race from where you stand to your map marker (0.4-8 km). Players near you can join for 30 s; the winner is paid. |
+| `/turf` | admins also `add <metres> <name>`, `remove <name>` | Who holds which turf. A crew takes one by holding it 60 s. |
+| `/sprint` | `[join or leave]` | A quick race from where you stand to your map marker (0.4-8 km). Players near you can join for 30 s. |
 | `/passive` | `[on/off]` | You can't hurt players and they can't hurt you. Goes on after 10 s; refused within 60 s of hitting a player. Off at once. |
 | `/safezone` | `add <metres> <name>`, `remove <name>` or `list` | **Admin:** zones around where you stand where no player can hurt another, marked on everyone's map. |
 | `/pvp` | `[on/off]` | **Admin:** whether players can hurt each other on this server. |
 | `/event` | admins also `on/off`, `now [race/meet/bounty]`, `every <minutes>`, `spot add/remove/list` | What event is on and when the next comes: races, car meets and bounties, marked on the map. Off until an admin turns them on. |
-| `/job` | `taxi`, `delivery` or `quit`; admins also `point add/remove/list` | A run between two job points, marked on the map, paid into your wallet by distance. |
-| `/money` | | Your wallet. |
-| `/dealer` | `[category]`; admins also `add/remove/list` | Car prices, or the cars in a category. |
-| `/buy` | `<name>` | Buy a car with your wallet (at a dealer, if the server has any). |
-| `/sell` | `<name>` | Sell one of your cars back for half its price. |
-| `/garage` | `[name or save]` | Your cars; a name brings it out; `save` keeps the looks of the garage car you sit in. |
 | `/fix` | none | Repair the car you drive. Stop first. Admins only, unless the host opens it to everyone. |
 | `/flip` | none | Turn your overturned car upright. Same rule as `/fix`; nobody may stand right beside it. |
 | `/dv` | none | Remove your `/car` vehicle. |
@@ -110,7 +104,7 @@ apply, including permissions on commands sent through `execute`.
 | `discord` | `on` or `off` | Shows SixM on your Discord profile, or stops. On unless you turn it off. |
 | `disconnect` | none | Leave and clear the remembered server. |
 | `story` | `[on/off]` | Check mode, switch to story (on) or free roam (off). Switching loads your last save. |
-| `save` | `[new/own/keep]` | Check which save free roam uses. The next time free roam loads, `new` starts it afresh and `own` starts it from a copy of your story. `keep` undoes either before then. |
+| `save` | `[new/own]` | Check which save free roam started from. It starts afresh from the save SixM brings every time it loads, and keeps nothing it saves. `own` starts it from a copy of your story instead, each time; `new` goes back to the save SixM brings. |
 | `players` | none | Show your session and visible players, including round trips when measured. |
 | `peoplestate` | none | Show the game's counts of people and of requests that wait, for a report about invisible players. |
 | `pause` | `[status/trace]` | Show whether the world keeps running behind the pause menu, the game's pause tokens and clock, or the last calls for a pause token (`trace`), for reports about pausing. |
@@ -149,6 +143,9 @@ commands you don't understand.
 | `vehicles` | none | Inspect parked vehicle handling. |
 | `paint` | `[#player]` or `@object` | Read vehicle paint slots if supported. Defaults to your current vehicle. |
 | `npcs` | none | Report shared population state. |
+| `traffic` | none | The game's vehicles by distance (under 100 m, 100-250 m, beyond), how many are empty and moving, the drivers' population types, and ghost cars taken away. |
+| `ghosts` | `[off]` | Take away empty cars that keep moving near you (ghost cars); `off` stops it. On by default. |
+| `handover` | `[off]` | People your game drops while another player still sees them go on in that player's game; `off` removes them for everyone instead. On by default. |
 | `peds` | none | Inspect pedestrian handling. |
 | `riders` | none | Inspect NPC riders. |
 | `boats` | none | Show boat diagnostics. |
