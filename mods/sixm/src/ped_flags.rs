@@ -3,16 +3,23 @@
 //!
 //! A call only keeps the request ([`Asks`], per resource); nothing is sent
 //! to the game from the script's side, so calling it every frame costs
-//! nothing. The tick does the rest: it sets what is asked once, sets it again
-//! each second (a teleport, a cutscene or a new character can clear it), and
-//! gives it back when no resource asks for it any more, which includes a
-//! resource that stops, fails to start, or a server that is left.
+//! nothing. The tick does the rest: it holds the character still once, holds
+//! it again each second and right after a teleport (a teleport, a cutscene or
+//! a new character can let it go), sets the pace on every tick (the game
+//! reads it per frame, as `walk` sets it for the copies), and gives it back
+//! when no resource asks for it any more, which includes a resource that
+//! stops, fails to start, or a server that is left.
 //!
 //! Only what this set is given back. A character the game had already held
-//! still is left as the game had it. One whose undoing failed is tried again
-//! until it works or the character is gone. The invincible part is
-//! [`crate::god`]'s, not a second copy: it is on while the `god` resource or
-//! any resource here wants it.
+//! still is left as the game had it, and so is our own character while
+//! [`crate::skin`] hides it (it holds it there itself). One whose undoing
+//! failed is tried again until it works or the character is gone. A dead
+//! character is not held. The invincible part is [`crate::god`]'s, not a
+//! second copy: it is on while the `god` resource or any resource here wants
+//! it.
+//!
+//! `walk` sets the same pace only on the copies of other players and on
+//! traffic, never on our own character, so the two never meet.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -21,10 +28,11 @@ use larp_mod_api::{Args, Guid, Mod, game, natives as n, script::entity};
 
 /// The slowest and fastest pace `ped.set` takes (1 is the game's own). The
 /// fastest is the game's ceiling for it, as `walk` knows; the slowest is the
-/// card's own choice, not a number the game was seen to stop at.
+/// card's own choice, not a number the game was seen to stop at. `walk` only
+/// ever sends 1 to 1.15, so below 1 is not yet checked in the game.
 pub const PACE_LEAST: f32 = 0.5;
 pub const PACE_MOST: f32 = crate::walk::SPRINT_RATE_ENGINE_MAX;
-/// How often what is asked is set again on the same character.
+/// How often the hold is made again on the same character.
 const REFRESH: Duration = Duration::from_secs(1);
 
 /// A pace a script gave: a number from [`PACE_LEAST`] to [`PACE_MOST`].
@@ -119,6 +127,11 @@ trait Game {
     fn freeze(&mut self, ped: Guid, on: bool) -> bool;
     /// Whether it is on foot: None if it could not be read.
     fn on_foot(&mut self, ped: Guid) -> Option<bool>;
+    /// Whether it is dead or dying (false if it could not be read).
+    fn dead(&mut self, ped: Guid) -> bool;
+    /// Whether it is our own character hidden by [`crate::skin`] while we
+    /// play another: skin holds it still itself, so it is not let go.
+    fn hidden(&mut self, ped: Guid) -> bool;
     /// Sets its pace and says whether the call worked.
     fn pace(&mut self, ped: Guid, rate: f32) -> bool;
     /// Whether it is still there: None if it could not be read.
@@ -138,8 +151,6 @@ struct Hold {
 /// The character whose pace is set.
 struct Paced {
     ped: Guid,
-    rate: f32,
-    at: Instant,
 }
 
 #[derive(Default)]
@@ -147,6 +158,8 @@ pub struct Flags {
     hold: Option<Hold>,
     /// When the character was last looked at for the hold; None: look now.
     looked: Option<Instant>,
+    /// A teleport had the character at the last step.
+    moving: bool,
     /// Characters held by this whose letting go hasn't worked yet.
     thaw: Vec<Guid>,
     paced: Option<Paced>,
@@ -164,8 +177,21 @@ impl Flags {
         now: Instant,
     ) {
         let moving = g.moving();
+        // A teleport just let go of the character: looked at again at once.
+        if self.moving && !moving {
+            self.looked = None;
+        }
+        self.moving = moving;
         self.hold_step(g, frozen, ped, now, moving);
-        self.pace_step(g, pace, ped, now);
+        self.pace_step(g, pace, ped);
+    }
+
+    /// `h` is not held by this any more: let go of it if this held it,
+    /// unless skin hides it (it holds our own character still itself).
+    fn release(&mut self, g: &mut impl Game, h: Hold) {
+        if h.ours && !g.hidden(h.ped) {
+            self.thaw.push(h.ped);
+        }
     }
 
     fn hold_step(
@@ -181,9 +207,7 @@ impl Flags {
             .hold
             .take_if(|h| !want || ped.is_some_and(|p| p != h.ped))
         {
-            if h.ours {
-                self.thaw.push(h.ped);
-            }
+            self.release(g, h);
             self.looked = None;
         }
         // A character back before its letting go worked: still ours.
@@ -209,9 +233,14 @@ impl Flags {
         {
             return;
         }
-        // On foot only: a frozen character in a moving car is not what is
-        // meant, and the car is not the character. Unreadable: it waits.
-        match g.on_foot(ped) {
+        // On foot and alive only: a frozen character in a moving car is not
+        // what is meant, and the car is not the character; a dead one is let
+        // fall and come back, and held again after. Unreadable: it waits.
+        let free_to_hold = match g.on_foot(ped) {
+            Some(true) => Some(!g.dead(ped)),
+            other => other,
+        };
+        match free_to_hold {
             Some(true) => match g.frozen(ped) {
                 // Free, or set free by a teleport or the game: held again.
                 Some(false) => {
@@ -230,10 +259,8 @@ impl Flags {
                 None => {}
             },
             Some(false) => {
-                if let Some(h) = self.hold.take()
-                    && h.ours
-                {
-                    self.thaw.push(h.ped);
+                if let Some(h) = self.hold.take() {
+                    self.release(g, h);
                     self.let_go(g);
                 }
                 self.looked = Some(now);
@@ -243,13 +270,16 @@ impl Flags {
     }
 
     /// Lets go of the characters held by this that are still to be let
-    /// go; one that is gone is no longer asked anything.
+    /// go; one that is gone, or that skin hides now, is no longer asked
+    /// anything.
     fn let_go(&mut self, g: &mut impl Game) {
         self.thaw
-            .retain(|&p| g.exists(p) != Some(false) && !g.freeze(p, false));
+            .retain(|&p| !g.hidden(p) && g.exists(p) != Some(false) && !g.freeze(p, false));
     }
 
-    fn pace_step(&mut self, g: &mut impl Game, want: Option<f32>, ped: Option<Guid>, now: Instant) {
+    /// The pace is a per-frame setting (`walk` sets it each frame on the
+    /// copies too), so it is set on every step while asked: one call.
+    fn pace_step(&mut self, g: &mut impl Game, want: Option<f32>, ped: Option<Guid>) {
         if let Some(p) = self
             .paced
             .take_if(|p| want.is_none() || ped.is_some_and(|x| x != p.ped))
@@ -261,14 +291,10 @@ impl Flags {
         let (Some(rate), Some(ped)) = (want, ped) else {
             return;
         };
-        let due = self
-            .paced
-            .as_ref()
-            .is_none_or(|p| p.rate != rate || now.saturating_duration_since(p.at) >= REFRESH);
-        if due && g.pace(ped, rate) {
+        if g.pace(ped, rate) {
             // Set again: no giving back is left to do for it.
             self.level.retain(|&p| p != ped);
-            self.paced = Some(Paced { ped, rate, at: now });
+            self.paced = Some(Paced { ped });
         }
     }
 
@@ -327,6 +353,12 @@ impl Game for Live<'_> {
     fn on_foot(&mut self, ped: Guid) -> Option<bool> {
         game::in_any_vehicle(self.0, ped).map(|in_car| !in_car)
     }
+    fn dead(&mut self, ped: Guid) -> bool {
+        crate::world::is_dead(self.0, ped)
+    }
+    fn hidden(&mut self, ped: Guid) -> bool {
+        crate::skin::hides(self.0, ped)
+    }
     fn pace(&mut self, ped: Guid, rate: f32) -> bool {
         self.0
             .call(
@@ -358,6 +390,9 @@ mod tests {
         held: BTreeSet<u64>,
         paces: BTreeMap<u64, f32>,
         in_car: BTreeSet<u64>,
+        dead: BTreeSet<u64>,
+        /// Hidden by skin: our own character while we play another.
+        hidden: BTreeSet<u64>,
         gone: BTreeSet<u64>,
         failing: bool,
         unreadable: bool,
@@ -384,6 +419,12 @@ mod tests {
         }
         fn on_foot(&mut self, ped: Guid) -> Option<bool> {
             (!self.unreadable).then(|| !self.in_car.contains(&ped.low))
+        }
+        fn dead(&mut self, ped: Guid) -> bool {
+            self.dead.contains(&ped.low)
+        }
+        fn hidden(&mut self, ped: Guid) -> bool {
+            self.hidden.contains(&ped.low)
         }
         fn pace(&mut self, ped: Guid, rate: f32) -> bool {
             if self.failing {
@@ -680,42 +721,36 @@ mod tests {
     }
 
     #[test]
-    fn the_pace_is_set_again_each_second_and_when_it_changes() {
+    fn the_pace_is_set_on_every_step_while_asked() {
         let (mut f, mut game, t) = (Flags::default(), Fake::default(), Instant::now());
         f.step(&mut game, false, Some(0.6), Some(A), t);
         assert_eq!(game.pace_of(A), 0.6);
+        // A per-frame setting: the game is told again on every step.
+        game.paces.clear();
         f.step(
             &mut game,
             false,
             Some(0.6),
             Some(A),
-            t + Duration::from_millis(500),
+            t + Duration::from_millis(16),
         );
-        assert_eq!(game.paces_set, 1, "not every frame");
+        assert_eq!(game.pace_of(A), 0.6);
+        assert_eq!(game.paces_set, 2, "once per step, one call");
         f.step(
             &mut game,
             false,
             Some(0.9),
             Some(A),
-            t + Duration::from_millis(600),
+            t + Duration::from_millis(32),
         );
         assert_eq!(game.pace_of(A), 0.9, "a new pace is set at once");
-        game.paces.clear();
-        f.step(
-            &mut game,
-            false,
-            Some(0.9),
-            Some(A),
-            t + Duration::from_millis(600) + REFRESH,
-        );
-        assert_eq!(
-            game.pace_of(A),
-            0.9,
-            "and again in case the game cleared it"
-        );
-        f.step(&mut game, false, None, Some(A), t + REFRESH * 3);
+        assert_eq!(game.paces_set, 3);
+        f.step(&mut game, false, None, Some(A), t + REFRESH);
         assert_eq!(game.pace_of(A), 1.0);
         assert!(!f.busy());
+        let paces = game.paces_set;
+        f.step(&mut game, false, None, Some(A), t + REFRESH * 2);
+        assert_eq!(game.paces_set, paces, "given back once");
     }
 
     #[test]
@@ -737,5 +772,76 @@ mod tests {
         f.step(&mut game, false, Some(0.6), Some(A), t);
         assert_eq!(game.pace_of(A), 0.6);
         assert!(f.level.is_empty());
+    }
+
+    #[test]
+    fn our_own_character_hidden_by_skin_is_not_let_go() {
+        // Held on foot as A; skin.set moves us into B and hides A, holding
+        // it still itself so it does not fall through the ground.
+        let (mut f, mut game, t) = (Flags::default(), Fake::default(), Instant::now());
+        f.step(&mut game, true, None, Some(A), t);
+        assert!(game.held.contains(&A.low));
+        let freezes = game.freezes;
+        game.hidden.insert(A.low);
+        f.step(&mut game, true, None, Some(B), t);
+        assert!(game.held.contains(&A.low), "A stays as skin holds it");
+        assert!(game.held.contains(&B.low), "and B is held now");
+        assert_eq!(game.freezes, freezes + 1, "no letting go of A");
+        assert!(f.thaw.is_empty());
+        // Nor when it is asked off while A is hidden.
+        f.step(&mut game, false, None, Some(B), t + REFRESH);
+        assert!(game.held.contains(&A.low) && !game.held.contains(&B.low));
+        // A switch in a failing moment left A to let go, then skin hid it:
+        // it is dropped, not let go later.
+        let (mut f, mut game) = (Flags::default(), Fake::default());
+        f.step(&mut game, true, None, Some(A), t);
+        game.failing = true;
+        f.step(&mut game, true, None, Some(B), t);
+        game.failing = false;
+        game.hidden.insert(A.low);
+        f.step(&mut game, true, None, Some(B), t + REFRESH);
+        assert!(game.held.contains(&A.low) && f.thaw.is_empty());
+    }
+
+    #[test]
+    fn a_dead_character_is_let_go_and_held_again_when_it_is_back() {
+        let (mut f, mut game, t) = (Flags::default(), Fake::default(), Instant::now());
+        game.dead.insert(A.low);
+        f.step(&mut game, true, None, Some(A), t);
+        assert!(game.held.is_empty(), "not held while dead");
+        game.dead.clear();
+        f.step(&mut game, true, None, Some(A), t + REFRESH);
+        assert!(game.held.contains(&A.low));
+        game.dead.insert(A.low);
+        f.step(&mut game, true, None, Some(A), t + REFRESH * 2);
+        assert!(game.held.is_empty(), "let go when it dies");
+        game.dead.clear();
+        f.step(&mut game, true, None, Some(A), t + REFRESH * 3);
+        assert!(game.held.contains(&A.low), "held again when back");
+    }
+
+    #[test]
+    fn the_hold_is_looked_at_again_on_the_first_step_after_a_teleport() {
+        let (mut f, mut game, t) = (Flags::default(), Fake::default(), Instant::now());
+        f.step(&mut game, true, None, Some(A), t);
+        game.moving = true;
+        f.step(
+            &mut game,
+            true,
+            None,
+            Some(A),
+            t + Duration::from_millis(100),
+        );
+        // The teleport let it go at its end; no waiting out the second.
+        game.held.clear();
+        game.moving = false;
+        f.step(
+            &mut game,
+            true,
+            None,
+            Some(A),
+            t + Duration::from_millis(200),
+        );
+        assert!(game.held.contains(&A.low));
     }
 }
