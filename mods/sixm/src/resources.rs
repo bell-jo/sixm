@@ -369,6 +369,7 @@ impl Shared {
         self.markers.release(owner);
         crate::combat::release_hold(owner);
         self.seat.forget(owner);
+        self.fades.release(owner);
     }
 
     /// Whether the race has the player's seat: a `race.seat` this frame, or
@@ -376,8 +377,6 @@ impl Shared {
     /// refused then, and what it kept is dropped.
     fn race_holds(&self) -> bool {
         self.race_seat.map_or(self.race_seated, |car| car.is_some())
-
-        self.fades.release(owner);
     }
 
     /// The people `owner` placed are no longer asked for; the next turn
