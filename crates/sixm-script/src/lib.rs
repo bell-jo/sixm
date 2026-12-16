@@ -494,11 +494,16 @@ impl Vm {
         });
         self.deadline.set(outer);
         results.map_err(|e| {
+            let mut why = first_line(&err(e));
+            // Luau's own words say nothing a script author can act on.
+            if why.contains("attempt to yield") {
+                why = "a provided function can't wait (Wait, an await or any yield)".into();
+            }
             format!(
                 "{}.{}: {}",
                 self.name,
                 clip(name, PROVIDED_NAME_MAX),
-                first_line(&err(e))
+                why
             )
         })
     }

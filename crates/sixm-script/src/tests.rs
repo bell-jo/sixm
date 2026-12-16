@@ -481,7 +481,8 @@ fn a_call_that_cannot_be_answered_says_why() {
         "t",
         "provide('boom', function() error('no money') end)
          provide('long', function() error(string.rep('x', 5000)) end)
-         provide('ok', function() return 1 end)",
+         provide('ok', function() return 1 end)
+         provide('waits', function() coroutine.yield() return 1 end)",
     )
     .unwrap();
     calls.publish(&bank);
@@ -501,6 +502,20 @@ fn a_call_that_cannot_be_answered_says_why() {
     assert!(
         boom.starts_with("bank.boom: ") && boom.contains("no money") && !boom.contains('\n'),
         "{boom}"
+    );
+    // A provided function can't wait: said in words a script author can act on.
+    assert_eq!(
+        refused(&shop, "call('bank', 'waits')"),
+        "bank.waits: a provided function can't wait (Wait, an await or any yield)"
+    );
+    // The same when the caller itself runs in a coroutine (a FiveM thread).
+    assert_eq!(
+        shop.eval(
+            "local co = coroutine.create(function() return call('bank', 'waits') end)
+             local _, r, why = coroutine.resume(co) return { r == nil, why }"
+        )
+        .unwrap(),
+        json!([true, "bank.waits: a provided function can't wait (Wait, an await or any yield)"])
     );
     assert!(
         refused(&shop, "call('bank', 'long')").len() < 300,
