@@ -26,6 +26,11 @@
 //! - `store.get(key)`, `store.set(key, value)`: kept between runs.
 //! - `set_zone(id, n)`: moves a player to zone `n`, a separate copy of the
 //!   world (players and cars are seen only within one); `player(id).zone`;
+//! - `set_join_zone(n, own)`: new players start in zone `n` (`n` + their
+//!   number with `own`), not zone 0; false if `own` finds no zone free. One
+//!   setting for the server, held by the last resource to set it and given
+//!   up when that resource stops; 0 is the default. A player coming back
+//!   keeps their zone;
 //! - `set_zone_ambient(n, on)`: whether the games in zone `n` share their
 //!   own people, traffic and parked cars with each other (they do until
 //!   told otherwise); off, a zone shows only what players and scripts put
@@ -386,6 +391,7 @@ impl Resources {
             dir,
             admins,
             Default::default(),
+            false,
             log,
         )
     }
@@ -395,6 +401,7 @@ impl Resources {
         dir: PathBuf,
         admins: Admins,
         admin_tag: crate::config::AdminTag,
+        online: bool,
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
         let (tx, rx) = mpsc::channel();
@@ -406,7 +413,7 @@ impl Resources {
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, Box::new(log)).run(rx, warnings))
+            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, online, Box::new(log)).run(rx, warnings))
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -440,7 +447,10 @@ enum Later {
 // One token per load, including server-only resources and failed starts.
 struct Cars(Handle, Arc<()>);
 impl Drop for Cars {
-    fn drop(&mut self) { self.0.stop_cars(&self.1); }
+    fn drop(&mut self) {
+        self.0.stop_cars(&self.1);
+        self.0.stop_join_zone(&self.1);
+    }
 }
 
 struct Running {
@@ -453,6 +463,7 @@ struct Running {
 }
 
 struct Host {
+    online: bool,
     db: crate::database::Engine,
     session: std::rc::Rc<std::cell::Cell<Option<(Option<u64>, Instant)>>>,
     handle: Handle,
@@ -568,7 +579,13 @@ fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem:
     Ok(bundle)
 }
 
-pub(crate) fn check_declarations(root: &Path) -> Vec<String> {
+// One reserved name, even on case-insensitive filesystems. A stale folder
+// must not start on refresh, direct start/restart, or automatic discovery.
+fn enabled(name: &str, online: bool) -> bool {
+    !name.eq_ignore_ascii_case("online") || (online && name == "online")
+}
+
+pub(crate) fn check_declarations(root: &Path, online: bool) -> Vec<String> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -589,6 +606,7 @@ pub(crate) fn check_declarations(root: &Path) -> Vec<String> {
     dirs.sort();
     for dir in dirs {
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { continue };
+        if !enabled(name, online) { continue; }
         if !dir.canonicalize().is_ok_and(|path| path.starts_with(&real_root)) {
             out.push(format!("{name}: resource directory is outside the configured folder"));
             continue;
@@ -732,9 +750,11 @@ impl Host {
         dir: PathBuf,
         admins: Admins,
         admin_tag: crate::config::AdminTag,
+        online: bool,
         log: Box<dyn Fn(String) + Send>,
     ) -> Host {
         Host {
+            online,
             db,
             session: Default::default(),
             handle,
@@ -764,6 +784,7 @@ impl Host {
         let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
+            if !enabled(&name, self.online) { continue; }
             let manifest = e.path().join("resource.toml");
             if good_name(&name) && manifest.is_file() {
                 let auto = std::fs::read_to_string(&manifest).ok().and_then(|t| toml::from_str::<Manifest>(&t).ok()).is_none_or(|m| m.autostart);
@@ -1105,6 +1126,9 @@ impl Host {
 
     /// Loads resource `name` (again, if running).
     fn start(&mut self, name: &str) -> String {
+        if !enabled(name, self.online) {
+            return "online is optional: enable it in server.toml and use its exact lowercase name".into();
+        }
         if !good_name(name) {
             return format!("`{name}` is no resource name (letters, digits, - and _)");
         }
@@ -1308,6 +1332,8 @@ impl Host {
         let h = self.handle.clone();
         // The model is a string: a Lua number can't hold 64 bits.
         let fleet = instance.clone();
+        // The same token holds the start zone this resource chose, if it did.
+        let holder = instance.clone();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
             let (mut handoff, mut place) = (false, None);
             if let Value::Table(t) = &options {
@@ -1348,7 +1374,11 @@ impl Host {
             }
         })?;
         let h = self.handle.clone();
+        vm.function("", "car_model", move |_, object: u32| Ok(h.car_model(object).map(|m| format!("{m:016x}"))))?;
+        let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
+        let h = self.handle.clone();
+        vm.function("", "set_join_zone", move |_, (zone, own): (u32, Option<bool>)| Ok(h.set_join_zone(&holder, zone, own.unwrap_or(false))))?;
         let h = self.handle.clone();
         vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
@@ -1433,6 +1463,14 @@ impl Host {
         vm.function("", "give_weapon", move |_, (id, name): (u32, String)| {
             if id != 0 && !name.is_empty() && name.len() <= 40 {
                 later.borrow_mut().push(Later::Local("weapons:script".into(), vec![Json::from(id), Json::from(name)]));
+            }
+            Ok(())
+        })?;
+        // The weapons resource checks the rest and reports on `weapons:taken`.
+        let later = self.later.clone();
+        vm.function("", "take_weapon", move |_, (id, hash): (u32, String)| {
+            if id != 0 && !hash.is_empty() && hash.len() <= 40 {
+                later.borrow_mut().push(Later::Local("weapons:take".into(), vec![Json::from(id), Json::from(hash)]));
             }
             Ok(())
         })?;

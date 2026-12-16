@@ -176,7 +176,7 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
         }
     }
     if !unused.is_empty() {
-        x.notes.push(format!("files sixm can't use (models, maps, sounds of GTA V): {}", unused.into_iter().collect::<Vec<_>>().join(" ")));
+        x.notes.push(format!("files sixm can't use (models, maps, sounds made for FiveM): {}", unused.into_iter().collect::<Vec<_>>().join(" ")));
     }
     for d in said.list("dependency").iter().chain(said.list("dependencie")) {
         if !d.starts_with('/') {

@@ -23,6 +23,7 @@ mod anim;
 mod car_lights;
 mod entry_hook;
 mod game_home;
+mod ghost_cars;
 mod game_phone;
 mod game_picture;
 mod game_text;
@@ -77,6 +78,7 @@ mod nui_browser;
 mod nui_frames;
 mod nui_input;
 mod objects;
+mod moves;
 mod outfit;
 mod fivem;
 mod far_cars;
@@ -175,6 +177,7 @@ mod script_markers;
 mod world_markers;
 mod sky_cam;
 mod killer_cam;
+mod script_cam;
 mod fx_trace;
 mod switch_fx;
 mod game_notice;
@@ -252,7 +255,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
 const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | streams [download CODE|without CODE|cancel] | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
+update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -389,6 +392,7 @@ fn main(m: Mod, provider: *const ()) {
         timed(&ticker, "tp", || tp::tick(&ticker));
         sky_cam::tick(&ticker);
         killer_cam::tick(&ticker);
+        script_cam::tick(&ticker);
         fx_trace::tick(&ticker);
         far_cars::finish_frame(&ticker);
         timed(&ticker, "skin", || skin::tick(&ticker));
@@ -405,6 +409,9 @@ fn main(m: Mod, provider: *const ()) {
         if !switching {
             timed(&ticker, "update", || update::tick(&ticker, net::joined()));
         }
+        // The server's name for the resources, before their tick: it holds
+        // the network.
+        browse::note_current(&ticker);
         // The server's resources (they take the network's events net's
         // tick queued, and the typed text), then the console (F9).
         timed(&ticker, "resources", || net::with_client_or_none(|c| resources::tick(&ticker, c, c.map(|c| c.view()))));
@@ -457,6 +464,7 @@ fn main(m: Mod, provider: *const ()) {
         tp::stop(&unloader);
         sky_cam::stop(&unloader);
         killer_cam::stop(&unloader);
+        script_cam::stop(&unloader);
         fx_trace::stop(&unloader);
         // The mod going must not leave our own character hidden.
         protection::drain(&unloader);
@@ -843,6 +851,9 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "slowtime" => slow_time::command(m),
         "crashcam" => crash_cam::command(m),
         "npcs" => Ok(npcs::report(net::view().as_ref())),
+        "traffic" => Ok(npcs::traffic_report(m)),
+        "ghosts" => Ok(npcs::set_ghosts(w.next() != Some("off"))),
+        "handover" => Ok(npcs::set_handover(w.next() != Some("off"))),
         "peds" => Ok(parked::peds_report(m)),
         "riders" => Ok(npcs::riders(m)),
         "flightlog" => {

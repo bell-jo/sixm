@@ -53,22 +53,31 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("peds/ui/menu.js", include_str!("../resources/peds/ui/menu.js")),
     ("roster/resource.toml", include_str!("../resources/roster/resource.toml")),
     ("roster/client.luau", include_str!("../resources/roster/client.luau")),
+    ("roster/server.luau", include_str!("../resources/roster/server.luau")),
     ("roster/ui/index.html", include_str!("../resources/roster/ui/index.html")),
     ("roster/ui/roster.css", include_str!("../resources/roster/ui/roster.css")),
     ("roster/ui/roster.js", include_str!("../resources/roster/ui/roster.js")),
-    ("roster/ui/coast.svg", include_str!("../resources/roster/ui/coast.svg")),
     ("bug/resource.toml", include_str!("../resources/bug/resource.toml")),
     ("bug/server.luau", include_str!("../resources/bug/server.luau")),
     ("moderation/resource.toml", include_str!("../resources/moderation/resource.toml")),
     ("moderation/client.luau", include_str!("../resources/moderation/client.luau")),
     ("moderation/server.luau", include_str!("../resources/moderation/server.luau")),
+    ("crews/resource.toml", include_str!("../resources/crews/resource.toml")),
+    ("crews/server.luau", include_str!("../resources/crews/server.luau")),
+    ("crews/client.luau", include_str!("../resources/crews/client.luau")),
     ("crash/resource.toml", include_str!("../resources/crash/resource.toml")),
     ("crash/server.luau", include_str!("../resources/crash/server.luau")),
+    ("events/resource.toml", include_str!("../resources/events/resource.toml")),
+    ("events/server.luau", include_str!("../resources/events/server.luau")),
+    ("events/client.luau", include_str!("../resources/events/client.luau")),
     ("flight/resource.toml", include_str!("../resources/flight/resource.toml")),
     ("flight/server.luau", include_str!("../resources/flight/server.luau")),
     ("god/resource.toml", include_str!("../resources/god/resource.toml")),
     ("god/server.luau", include_str!("../resources/god/server.luau")),
     ("god/client.luau", include_str!("../resources/god/client.luau")),
+    ("passive/resource.toml", include_str!("../resources/passive/resource.toml")),
+    ("passive/server.luau", include_str!("../resources/passive/server.luau")),
+    ("passive/client.luau", include_str!("../resources/passive/client.luau")),
     ("playerblips/resource.toml", include_str!("../resources/playerblips/resource.toml")),
     ("playerblips/client.luau", include_str!("../resources/playerblips/client.luau")),
     ("race/resource.toml", include_str!("../resources/race/resource.toml")),
@@ -78,6 +87,9 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("save/resource.toml", include_str!("../resources/save/resource.toml")),
     ("save/server.luau", include_str!("../resources/save/server.luau")),
     ("save/client.luau", include_str!("../resources/save/client.luau")),
+    ("sprint/resource.toml", include_str!("../resources/sprint/resource.toml")),
+    ("sprint/server.luau", include_str!("../resources/sprint/server.luau")),
+    ("sprint/client.luau", include_str!("../resources/sprint/client.luau")),
     ("stats/resource.toml", include_str!("../resources/stats/resource.toml")),
     ("stats/server.luau", include_str!("../resources/stats/server.luau")),
     ("traffic/resource.toml", include_str!("../resources/traffic/resource.toml")),
@@ -93,6 +105,26 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
 /// The bundled default resources, as (path in `resources/`, text).
 pub fn bundled_files() -> &'static [(&'static str, &'static str)] {
     DEFAULT_RESOURCES
+}
+
+/// Only materialised at start for servers that explicitly opt in.
+pub const ONLINE: &[(&str, &str)] = &[
+    ("online/cars.luau", include_str!("../optional/online/cars.luau")),
+    ("online/client.luau", include_str!("../optional/online/client.luau")),
+    ("online/ui/index.html", include_str!("../optional/online/ui/index.html")),
+    ("online/ui/rank.css", include_str!("../optional/online/ui/rank.css")),
+    ("online/ui/rank.js", include_str!("../optional/online/ui/rank.js")),
+    ("online/config.luau", include_str!("../optional/online/config.luau")),
+    ("online/garage.luau", include_str!("../optional/online/garage.luau")),
+    ("online/jobs.luau", include_str!("../optional/online/jobs.luau")),
+    ("online/resource.toml", include_str!("../optional/online/resource.toml")),
+    ("online/server.luau", include_str!("../optional/online/server.luau")),
+];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OptionalResource {
+    Online,
 }
 
 const ADMINS_HEADER: &str = "\
@@ -138,6 +170,8 @@ pub struct Config {
     name_filter: Option<bool>,
     resources: Option<String>,
     update_resources: Option<bool>,
+    #[serde(default)]
+    optional: Vec<OptionalResource>,
     key: Option<String>,
     #[serde(default)]
     list: ListConfig,
@@ -381,6 +415,7 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     {
         args.no_compact_voice = !v;
     }
+    args.online = c.optional.iter().any(|v| matches!(v, OptionalResource::Online));
     if let Some(u) = c.update_resources
         && !flag("no_update_resources")
     {
@@ -932,6 +967,13 @@ mod tests {
         let mut given: Vec<String> = DEFAULT_RESOURCES.iter().map(|(path, _)| (*path).to_owned()).collect();
         given.sort();
         assert_eq!(given, found, "DEFAULT_RESOURCES and resources/ differ");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("optional");
+        found.clear();
+        files(&root, &root, &mut found);
+        found.sort();
+        let mut optional: Vec<String> = ONLINE.iter().map(|(path, _)| (*path).to_owned()).collect();
+        optional.sort();
+        assert_eq!(optional, found, "ONLINE and optional/ differ");
     }
 
     #[test]

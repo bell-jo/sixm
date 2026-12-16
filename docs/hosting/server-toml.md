@@ -35,10 +35,11 @@ without a file asks for visibility and name, then writes the setup.
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `compact_voice` | boolean | true | true/false: send games that decode Opus and agree to it only the Opus part of each voice frame, about a quarter of the voice bytes (`--no-compact-voice` turns it off). With `false`, or with games and servers from before it, wideband games get each frame whole (8 kHz and Opus), as before. Games without Opus get the 8 kHz part either way. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
-| `idle_heartbeat` | boolean | true | true/false: a player standing still (body and place unchanged) is passed on 4-5 times a second instead of about 20; the first change goes at once. Saves about a fifth of the server's upload with a few players standing about. `false` (or `--no-idle-heartbeat`) passes on every update, as before. Needs no client update; takes effect on restart. | `false` |
+| `idle_heartbeat` | boolean | true | true/false: a player standing still (body and place unchanged) is passed on 4-5 times a second instead of about 20; the first change goes at once. A player standing in the game's idle animation, or sitting in a car, gets every other pose (aiming, shooting and the like at once), and a sitting player's state goes as a still one's while car, seat and driver inputs stay the same. Saves about a fifth of the server's upload with a few players standing about. `false` (or `--no-idle-heartbeat`) passes on every update, as before. Needs no client update; takes effect on restart. | `false` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
 | `update_resources` | boolean | true | true/false: a newer build updates the default resources it ships, except files you changed ([Updating a server](updates.md#the-default-resources)). false: it only adds missing files, as before. | `false` |
+| `optional` | list of strings | `[]` | Optional resources the build carries but no server gets by default. The only one is `"online"`, FasterMP's own game mode (jobs, wallet, garage, levels): listed, it is written to `resources/online/` and kept up to date; not listed, it never starts ([Optional game mode](#optional-game-mode)). Any other name stops the server with an error. | `["online"]` |
 | `key` | string | `"sixm-server.key"` | Server identity file path, created if missing. Keep it private and stable. | `"sixm-server.key"` |
 
 **`bind` to one home-network address** (like `"192.168.1.5:30120"`): games on the same PC no
@@ -154,3 +155,19 @@ are already here are not affected.
 
 ### Resource database
 Optional [database] settings and limits: [database guide](../modding/database.md).
+
+## Optional game mode
+
+Add `optional = ["online"]` at the top level of `server.toml` and restart for
+[FasterMP's public game mode](../../apps/sixm-server/optional/online/README.md).
+A release already contains it. No copying is required. Before enabling it on
+an older server, follow the migration steps there and disable overlapping
+resources. Existing host folders are not removed or disabled automatically.
+
+The default is `optional = []`. Init never installs the mode. A listed server
+writes it to `resources/online/` at startup, even when enabled on the same build.
+Edited files stay in place; updates are offered in `resources/.new/online/`.
+The optional update record and backup are separate in `resources/.optional/`.
+With `update_resources = false` only missing files are added. Remove the entry
+and restart to leave the folder and data untouched and disable the reserved
+name, including manual starts and refresh.

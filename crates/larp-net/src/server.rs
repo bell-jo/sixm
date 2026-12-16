@@ -17,7 +17,7 @@
 //! the pipes: resource bundles, events both ways (limited per player,
 //! [`Limit`]), command lines and notices.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -241,6 +241,24 @@ pub const PED_FAR: f32 = 280.0;
 /// An NPC goes on in a player's game within this (m) of it, when its owner
 /// leaves it behind or leaves.
 pub const PED_HANDOVER: f32 = 200.0;
+/// A game that culled an NPC isn't handed it back for this long.
+pub const CULL_BLOCK: Duration = Duration::from_secs(30);
+/// Players this close to a spot fill it: the lowest id of them (sixm's `npcs::CHARGE`).
+pub const CULL_FILL: f32 = 150.0;
+
+/// Of the players near a culled NPC (id, distance), the one that keeps it:
+/// the lowest id within [`CULL_FILL`], else the nearest.
+fn heir_of(near: &[(u32, f32)]) -> Option<u32> {
+    near.iter().filter(|(_, d)| *d <= CULL_FILL).map(|(id, _)| *id).min()
+        .or_else(|| near.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(id, _)| *id))
+}
+
+#[test]
+fn the_game_filling_the_spot_keeps_a_culled_npc_else_the_nearest() {
+    assert_eq!(heir_of(&[(5, 20.0), (3, 140.0)]), Some(3));
+    assert_eq!(heir_of(&[(5, 160.0), (3, 190.0)]), Some(5));
+    assert_eq!(heir_of(&[]), None);
+}
 /// An owner this far (m) from its object hands it to a player within
 /// [`HANDOVER_NEAR`] of it, if there is one.
 pub const HANDOVER_FAR: f32 = 250.0;
@@ -573,6 +591,8 @@ struct ObjectWindow {
     share_quiet_zone: [u64; 2],
     transferred: [u64; 2],
     removed: [u64; 2],
+    /// NPCs another game kept after their owner's game culled them.
+    culls_handed: u64,
     // Accepted object-state packets, not counts of unique entities.
     pedestrian_updates: u64,
     traffic_driver_updates: u64,
@@ -691,12 +711,25 @@ struct Hub {
     scripts: Option<Arc<dyn Scripts>>,
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
+    /// Per NPC, the games that culled it lately, and until when they aren't
+    /// handed it back ([`CULL_BLOCK`]).
+    cull_blocks: HashMap<u32, Vec<(u32, Instant)>>,
     object_relays: BTreeMap<u32, ObjectRelay>,
     script_looks: VecDeque<u32>,
     script_looks_sent: Instant,
     /// Zones whose games share none of their own people, traffic and parked
     /// cars: only what players and scripts put there is seen in one.
     quiet_zones: std::collections::BTreeSet<u32>,
+    /// Where a new player starts, as the last script to set it asked.
+    start_zone: Option<StartZone>,
+}
+
+/// A server script's choice of the zone new players start in. `holder` is
+/// the resource's token: only it takes the choice back.
+struct StartZone {
+    holder: Arc<()>,
+    zone: u32,
+    own: bool,
 }
 
 impl Hub {
@@ -740,6 +773,7 @@ impl Hub {
         self.grants.remove(&id);
         self.object_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
+        self.cull_blocks.remove(&id);
         self.objects.remove(&id)
     }
     fn world_now(&self) -> World {
@@ -820,7 +854,7 @@ impl Hub {
                 o if ambient(o) => HANDOVER_NEAR,
                 _ => f32::INFINITY,
             };
-            match self.nearest_for(at, id, zone,self.objects[&oid].street.is_some()).filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach)) {
+            match self.nearest_unblocked(oid, at, id, zone, self.objects[&oid].street.is_some()).filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach)) {
                 Some(n) => {
                     let o = self.objects.get_mut(&oid).expect("object");
                     o.assign_owner(n);
@@ -1075,7 +1109,45 @@ impl Hub {
 
     /// The player in `zone` nearest `at` other than `but`: the one with a
     /// known place nearest, else any.
-    fn nearest(&self, at: [f32; 3], but: u32, zone: u32) -> Option<u32> {self.nearest_for(at,but,zone,false)}
+    /// Whether `peer` culled `object` within [`CULL_BLOCK`].
+    fn cull_blocked(&self, object: u32, peer: u32) -> bool {
+        let now = Instant::now();
+        self.cull_blocks.get(&object).is_some_and(|b| b.iter().any(|(p, until)| *p == peer && *until > now))
+    }
+    /// [`Self::nearest_for`], leaving out the games that culled `object` lately.
+    fn nearest_unblocked(&self, object: u32, at: [f32; 3], but: u32, zone: u32, street: bool) -> Option<u32> {
+        let mut best: Option<(u32, f32)> = None;
+        for (id, p) in &self.peers {
+            if *id == but || p.zone != zone || (street && p.street_session.is_none()) || self.cull_blocked(object, *id) {
+                continue;
+            }
+            let d = p.pos.map_or(f32::MAX, |q| dist(q, at));
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((*id, d));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+    /// Who keeps NPC `object` when its owner `culler`'s game culled it: a
+    /// player in the same zone within [`PED_HANDOVER`], not one that culled it
+    /// in the last [`CULL_BLOCK`] (two games would pass it back and forth).
+    /// First the one whose game fills that spot (the lowest id within
+    /// [`CULL_FILL`], as the games pick), then the nearest.
+    fn heir_for_cull(&mut self, object: u32, culler: u32) -> Option<u32> {
+        let o = self.objects.get(&object)?;
+        if o.kind != ObjectKind::Ped || o.street.is_some() || o.auto_place { return None; }
+        let (at, zone, now) = (o.pos, self.zone_of(culler), Instant::now());
+        let blocked = self.cull_blocks.entry(object).or_default();
+        blocked.retain(|(_, until)| *until > now);
+        let blocked: Vec<u32> = blocked.iter().map(|(p, _)| *p).collect();
+        let near: Vec<(u32, f32)> = self.peers.iter()
+            .filter(|(id, p)| **id != culler && p.zone == zone && p.announced && !blocked.contains(id))
+            .filter_map(|(id, p)| p.pos.map(|q| (*id, dist(q, at))))
+            .filter(|(_, d)| *d <= PED_HANDOVER)
+            .collect();
+        heir_of(&near)
+    }
+
     fn nearest_for(&self, at: [f32; 3], but: u32, zone: u32, street:bool) -> Option<u32> {
         let mut best: Option<(u32, f32)> = None;
         for (id, p) in &self.peers {
@@ -1655,6 +1727,46 @@ impl Handle {
         moved
     }
 
+    /// Sets the zone new players start in (`zone`, or `zone` + their ID
+    /// with `own`) for the resource `holder`; the last to set it holds it.
+    /// 0 without `own` is the default: everyone starts in zone 0. False,
+    /// and nothing changed, when `own` could not give the next player a zone.
+    pub fn set_join_zone(&self, holder: &Arc<()>, zone: u32, own: bool) -> bool {
+        let mut h = hub(&self.hub);
+        if own && zone.checked_add(h.next_id).is_none() {
+            return false;
+        }
+        let before = h.start_zone.as_ref().map(|s| (s.zone, s.own));
+        h.start_zone = (zone != 0 || own).then(|| StartZone {
+            holder: holder.clone(),
+            zone,
+            own,
+        });
+        drop(h);
+        // A script may call this often: only a change is worth a log line.
+        if before != (zone != 0 || own).then_some((zone, own)) {
+            (self.log)(format!(
+                "new players start in zone {zone}{}",
+                if own { " + their number" } else { "" }
+            ));
+        }
+        true
+    }
+
+    /// Takes back `holder`'s choice of the zone new players start in, if it
+    /// still holds it (a later resource's stays).
+    pub fn stop_join_zone(&self, holder: &Arc<()>) {
+        let mut h = hub(&self.hub);
+        if h.start_zone
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.holder, holder))
+        {
+            h.start_zone = None;
+            drop(h);
+            (self.log)("new players start in zone 0 again".to_owned());
+        }
+    }
+
     /// Whether the games in `zone` share their own people, traffic and
     /// parked cars with each other (they do until told otherwise). Off, a
     /// zone shows only what players and scripts put there: a race's track
@@ -1725,6 +1837,14 @@ impl Handle {
     /// The looks stored for shared car `object`, if it has any.
     pub fn car_looks(&self, object: u32) -> Option<crate::proto::VehicleLooks> {
         hub(&self.hub).objects.get(&object)?.looks.clone()
+    }
+
+    /// The model of a shared car (any vehicle the server shares), or nothing
+    /// for another kind of object or none.
+    pub fn car_model(&self, object: u32) -> Option<u64> {
+        let h = hub(&self.hub);
+        let o = h.objects.get(&object)?;
+        (o.kind == ObjectKind::Vehicle).then_some(o.model)
     }
 
     /// Removes a shared object, whoever's it is.
@@ -1816,10 +1936,12 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         next_object: 1,
         grants: BTreeMap::new(),
         objects: BTreeMap::new(),
+        cull_blocks: HashMap::new(),
         object_relays: BTreeMap::new(),
         script_looks: VecDeque::new(),
         script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
+        start_zone: None,
         event_limit: options.event_limit,
         character_names,
         fluxer: options.fluxer.clone().map(Arc::new),
@@ -1975,7 +2097,7 @@ async fn keep(shared: Shared, log: Log) {
                     if owner_at.is_some_and(|p| dist(p, o.pos) > PED_FAR) && !occupied_parked(&h, o) {
                         let (owner, at, ped) = (o.owner, o.pos, o.kind == ObjectKind::Ped);
                         // A person goes on in the game of whoever is still by them.
-                        let near = h.nearest(at, owner, h.zone_of(owner)).filter(|n| ped && h.peers[n].pos.is_some_and(|p| dist(p, at) <= PED_HANDOVER));
+                        let near = h.nearest_unblocked(id, at, owner, h.zone_of(owner), false).filter(|n| ped && h.peers[n].pos.is_some_and(|p| dist(p, at) <= PED_HANDOVER));
                         match near {
                             Some(n) => {
                                 let o = h.objects.get_mut(&id).expect("object");
@@ -2039,6 +2161,7 @@ async fn keep(shared: Shared, log: Log) {
                     100.0 * l.lost_packets as f64 / l.sent_packets.max(1) as f64, l.cwnd as f64 * 8e-6 / l.rtt.as_secs_f64().max(0.001))
             }).collect();
             if !lines.is_empty() { log(format!("lines: interval_s={:.2} {}", world_sent.elapsed().as_secs_f64(), lines.join("; "))); }
+            if let Some(line) = crate::pose_change::take() { log(line); }
             world_sent = Instant::now();
             let h = hub(&shared);
             h.tell_world(h.world_now());
@@ -2314,6 +2437,29 @@ fn relay_encodes_once_only_with_listeners() {
     });
 }
 
+/// The pattern the docs give for several radios on one Radio key: the chosen
+/// channel by `"radio"`, the rest by `"listen"`.
+#[test]
+fn one_radio_key_reaches_only_the_chosen_channel() {
+    use VoiceHow::{Listen, Radio, Talk};
+    let (police, ems) = (1, 2);
+    let officer = [(police, Radio), (ems, Listen)];
+    let on_police = [(police, Talk)];
+    let on_ems = [(ems, Talk)];
+    assert!(channel_carries(&officer, &on_police, true), "the key reaches the chosen net");
+    assert!(!channel_carries(&officer, &on_ems, true), "and not the one they only listen to");
+    assert!(!channel_carries(&officer, &on_police, false), "no key, no one");
+    assert!(!channel_carries(&officer, &on_ems, false));
+    // They still hear both: every word hears the whole channel.
+    assert!(channel_carries(&on_police, &officer, false));
+    assert!(channel_carries(&on_ems, &officer, false));
+    // Switching the choice is a join with the other words.
+    let switched = [(police, Listen), (ems, Radio)];
+    assert!(!channel_carries(&switched, &on_police, true));
+    assert!(channel_carries(&switched, &on_ems, true));
+    assert!(on_radio(&officer) && on_radio(&switched));
+}
+
 #[test]
 fn a_channel_carries_a_frame_by_the_talkers_word() {
     use VoiceHow::{Listen, Radio, Talk};
@@ -2501,9 +2647,9 @@ fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> 
     };
     match msg {
         ClientMsg::Spawn { .. } => closed(admin()).map(|tell| (format!("#{id} may not share a car here ([console] cars)"), tell)),
-        ClientMsg::Remove { object } if h.script_cars.contains(object) =>
+        ClientMsg::Remove { object, .. } if h.script_cars.contains(object) =>
             Some((format!("#{id} may not remove object {object}: a server script's car"), "A car a server script made can't be dropped.")),
-        ClientMsg::Remove { object } => {
+        ClientMsg::Remove { object, .. } => {
             let made = h.objects.get(object).is_some_and(|o| o.kind == ObjectKind::Vehicle
                 && o.street.is_none() && o.parked_source.is_none() && o.tag == 0);
             if !made { return None; }
@@ -2590,12 +2736,24 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             bump(&mut h.object_window.transferred, updated.kind);
             (format!("object {object} taken by #{id}"), Some(ServerMsg::Object { object: updated }))
         }
-        ClientMsg::Remove { object } => {
+        ClientMsg::Remove { object, culled } => {
             if h.objects.get(&object).is_some_and(|o| o.owner == id && !occupied_parked(&h, o)) {
-                let o = h.remove_object(object).expect("object");
-                bump(&mut h.object_window.removed, o.kind);
-                let said = if o.kind == ObjectKind::Ped { String::new() } else { format!("#{id} removed object {object}") };
-                (said, Some(ServerMsg::Removed { object }))
+                // The owner's game culled an NPC: another game that sees it
+                // keeps it, and its copy there becomes the real one.
+                if culled == Some(true) && let Some(heir) = h.heir_for_cull(object, id) {
+                    h.cull_blocks.entry(object).or_default().push((id, Instant::now() + CULL_BLOCK));
+                    let o = h.objects.get_mut(&object).expect("object");
+                    o.assign_owner(heir);
+                    let o = o.clone();
+                    bump(&mut h.object_window.transferred, o.kind);
+                    h.object_window.culls_handed += 1;
+                    (format!("object {object} handed to #{heir} (#{id}'s game culled it)"), Some(ServerMsg::Object { object: o }))
+                } else {
+                    let o = h.remove_object(object).expect("object");
+                    bump(&mut h.object_window.removed, o.kind);
+                    let said = if o.kind == ObjectKind::Ped { String::new() } else { format!("#{id} removed object {object}") };
+                    (said, Some(ServerMsg::Removed { object }))
+                }
             } else {
                 (format!("#{id} may not remove object {object}"), None)
             }
@@ -3070,8 +3228,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // claiming a name, allocating an ID or disturbing a reconnect.
         // Only a still-held peer can pass its zone to its replacement.
         // The numeric ID outlives a real departure; the zone must not.
+        // The ID comes first: a zone of their own is built from it. It is
+        // only taken (below) once nothing can refuse the player any more.
+        let next_id = h.ids.get(&key).copied().unwrap_or(h.next_id);
         let held = h.ids.get(&key).and_then(|id| h.peers.get(id));
-        let zone = join_zone(&key, held.map(|p| (p.info.key.as_str(), p.zone)));
+        let start = h.start_zone.as_ref().map(|s| (s.zone, s.own));
+        let zone = join_zone(
+            &key,
+            held.map(|p| (p.info.key.as_str(), p.zone)),
+            start,
+            next_id,
+        )
+        .ok_or("there is no zone left to start you in")?;
         let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
@@ -3080,7 +3248,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
-            id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
+            id: next_id, players: others, world: h.world_now(),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
         };
@@ -3289,6 +3457,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     // of a client runs on when its game hangs.
     let mut moved: Option<Instant> = None;
     let mut idle = Idle::new(hub(&shared).idle);
+    // The last compact pose this player sent, for crate::pose_change.
+    let mut last_pose: Option<bytes::Bytes> = None;
     let mut heard = Instant::now();
     let ended = loop {
         tokio::select! {
@@ -3619,6 +3789,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
                     if let Some((_, seq, pose)) = crate::proto::decode_pose(&bytes) {
+                        // Counted before the idle filter: what the game sends.
+                        if let Some(c) = crate::compact_pose::pack(&crate::proto::encode_pose(id, seq, pose)) {
+                            crate::pose_change::note(last_pose.as_deref(), &c);
+                            last_pose = Some(c);
+                        }
                         // Standing still: one now and then (crate::idle).
                         let beat = match idle.pose(&bytes, Instant::now()) {
                             Go::Hold => continue,
@@ -3864,10 +4039,20 @@ fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Opti
     (bits != 0).then_some(bits)
 }
 
-fn join_zone(key: &str, held: Option<(&str, u32)>) -> u32 {
-    match held {
-        Some((owner, zone)) if owner == key => zone,
-        _ => 0,
+/// The zone a connection starts in: the one a still-held connection with the
+/// same key is in, else the server's `start` choice (`n`, or `n + id` for a
+/// zone of their own), else 0. None when `n + id` does not fit.
+fn join_zone(
+    key: &str,
+    held: Option<(&str, u32)>,
+    start: Option<(u32, bool)>,
+    id: u32,
+) -> Option<u32> {
+    match (held, start) {
+        (Some((owner, zone)), _) if owner == key => Some(zone),
+        (_, Some((zone, true))) => zone.checked_add(id),
+        (_, Some((zone, false))) => Some(zone),
+        _ => Some(0),
     }
 }
 
@@ -4142,9 +4327,31 @@ mod object_window_tests {
 #[test]
 fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
     let held = Some(("original", 1007));
-    assert_eq!(join_zone("original", held), 1007);
-    assert_eq!(join_zone("replacement", held), 0);
-    assert_eq!(join_zone("original", None), 0);
+    assert_eq!(join_zone("original", held, None, 4), Some(1007));
+    assert_eq!(join_zone("replacement", held, None, 4), Some(0));
+    assert_eq!(join_zone("original", None, None, 4), Some(0));
+}
+
+#[test]
+fn a_chosen_start_zone_is_for_new_connections_only() {
+    let held = Some(("original", 1007));
+    // A still-held connection keeps its zone, whatever the server chose since.
+    assert_eq!(join_zone("original", held, Some((50, true)), 4), Some(1007));
+    assert_eq!(
+        join_zone("replacement", held, Some((50, false)), 4),
+        Some(50)
+    );
+    assert_eq!(
+        join_zone("replacement", held, Some((50, true)), 4),
+        Some(54)
+    );
+    assert_eq!(join_zone("new", None, Some((0, true)), 9), Some(9));
+    // `n + id` that does not fit gives no zone.
+    assert_eq!(join_zone("new", None, Some((u32::MAX, true)), 1), None);
+    assert_eq!(
+        join_zone("new", None, Some((u32::MAX, false)), 1),
+        Some(u32::MAX)
+    );
 }
 
 #[cfg(test)]

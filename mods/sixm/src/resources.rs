@@ -219,6 +219,8 @@ struct Shared {
     out: Vec<Out>,
     view: Option<View>,
     me: Option<(u32, String)>,
+    /// The saved name's change count `me` was read at ([`crate::net::name_changes`]).
+    me_name: u32,
     player_blips: bool,
     /// What the race resource asked the map to show (`race.marks`).
     race_marks: Vec<crate::race::Mark>,
@@ -238,6 +240,8 @@ struct Shared {
     /// The people each other resource placed (`peds.place`), by resource
     /// name, and when each last changed them.
     placed_peds: BTreeMap<String, Vec<crate::race_organizers::Want>>,
+    /// The look of each person a resource placed, in its order (`peds.presets`).
+    placed_looks: BTreeMap<String, Vec<Option<u32>>>,
     placed_changed: BTreeMap<String, std::time::Instant>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
@@ -694,6 +698,19 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             sh.placed_peds.insert(owner.clone(), want);
         }
         Ok((true, None))
+    })?;
+    let (looks_shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("peds", "presets", move |lua, ()| {
+        let t = lua.create_table()?;
+        if let Some(looks) = looks_shared.borrow().placed_looks.get(&owner) {
+            for (i, look) in looks.iter().enumerate() {
+                match look {
+                    Some(key) => t.raw_set(i + 1, format!("{key:08x}"))?,
+                    None => t.raw_set(i + 1, false)?,
+                }
+            }
+        }
+        Ok(t)
     })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("peds", "clear", move |_, ()| {
@@ -1234,12 +1251,80 @@ fn pad_button(name: &str) -> Option<u32> {
     })
 }
 
+/// Why our own player is not asked out of a car now, if anything holds them.
+/// `in_car` is what the game reads (none: no answer); `task` is why the ped
+/// takes no task now ([`crate::world::task_block`]).
+fn leave_refusal(
+    in_car: Option<bool>,
+    moving: bool,
+    racing: bool,
+    task: Option<&str>,
+) -> Option<&str> {
+    match in_car {
+        None => Some("no native"),
+        Some(false) => Some("not in a vehicle"),
+        Some(true) if moving => Some("moving"),
+        Some(true) if racing => Some("racing"),
+        Some(true) => task,
+    }
+}
+
+/// `seat.leave()`: our own player gets out of the car they sit in, the
+/// way the game does it (`TASK_LEAVE_VEHICLE`, as rides take a passenger out), and
+/// the car stays where it is. True once the game took the task, or false and
+/// why. Nothing is kept: the script reads `car.health()` (nil on foot) to see
+/// them out, which takes a moment.
+fn seat_leave(vm: &Vm, m: &Mod) -> Result<(), String> {
+    use larp_mod_api::{Args, Guid, natives as n};
+    let m = m.clone();
+    vm.function("seat", "leave", move |_, ()| {
+        let Some(me) = game::player_ped(&m) else {
+            return Ok((false, Some("no player")));
+        };
+        let in_car = game::in_any_vehicle(&m, me);
+        let task = if in_car == Some(true) { crate::world::task_block(&m, me) } else { None };
+        let racing = crate::race::current_lock().is_some();
+        if let Some(why) = leave_refusal(in_car, crate::tp::pending(), racing, task) {
+            return Ok((false, Some(why)));
+        }
+        let Some(car) = crate::world::vehicle_of(&m, me) else {
+            return Ok((false, Some("not in a vehicle")));
+        };
+        let args = Args::new().guid(me).guid(car).int(0).guid(Guid::NONE).u64(0).int(0);
+        Ok(match m.call(n::TASK_LEAVE_VEHICLE, &args) {
+            Some(_) => (true, None),
+            None => (false, Some("no native")),
+        })
+    })
+}
+
 /// `ped.ragdoll(ms, {push = {x, y, z}}?)`: knocks our own player over for
 /// `ms`, with a push. True, or false and why. It starts a fall and nothing
 /// else: no request is kept, so there is nothing to give back when the
 /// resource stops or fails to start. The numbers and the refusals are
 /// [`crate::ragdoll`]'s.
 fn ped_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
+    // `ped.face(heading)`: our own player on foot turns to `heading`, in
+    // degrees as `player(id).heading` gives it. True, or false and why.
+    let mm = m.clone();
+    vm.function("ped", "face", move |_, heading: f64| {
+        if !heading.is_finite() {
+            return Err(mlua::Error::runtime("ped.face: a heading in degrees"));
+        }
+        let Some(me) = game::player_ped(&mm) else { return Ok((false, Some("no player"))) };
+        if game::in_any_vehicle(&mm, me) != Some(false) {
+            return Ok((false, Some("in a vehicle")));
+        }
+        if crate::tp::pending() {
+            return Ok((false, Some("moving")));
+        }
+        let radians = (heading.rem_euclid(360.0) as f32).to_radians();
+        Ok(match larp_mod_api::script::entity::set_entity_heading(&mm, me, radians) {
+            Some(()) => (true, None),
+            None => (false, Some("the game did not take it")),
+        })
+    })?;
+    camera_calls(vm, m)?;
     let m = m.clone();
     vm.function(
         "ped",
@@ -1266,6 +1351,40 @@ fn ped_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
     )
 }
 
+/// `camera.set(at, look, fov?, ms?)`, `camera.clear(ms?)`, `camera.held()`:
+/// a still camera for this resource ([`crate::script_cam`]).
+fn camera_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
+    fn point(t: &Table, what: &str) -> mlua::Result<[f32; 3]> {
+        let get = |k: &str| t.get::<Option<f32>>(k).ok().flatten();
+        match (get("x"), get("y"), get("z")) {
+            (Some(x), Some(y), Some(z)) => Ok([x, y, z]),
+            _ => Err(mlua::Error::runtime(format!("camera.set: {what} is {{x = , y = , z = }}"))),
+        }
+    }
+    fn ease(ms: Option<f64>) -> mlua::Result<std::time::Duration> {
+        let ms = ms.unwrap_or(0.0);
+        if !ms.is_finite() || !(0.0..=crate::script_cam::LONGEST_EASE_MS as f64).contains(&ms) {
+            return Err(mlua::Error::runtime("camera: ms is 0 to 10000"));
+        }
+        Ok(std::time::Duration::from_millis(ms as u64))
+    }
+    let mm = m.clone();
+    let owner = vm.name().to_owned();
+    vm.function("camera", "set", move |_, (at, look, fov, ms): (Table, Table, Option<f64>, Option<f64>)| {
+        let (at, look) = (point(&at, "the place")?, point(&look, "what it looks at")?);
+        let fov = fov.filter(|f| f.is_finite()).map(|f| f as f32);
+        Ok(match crate::script_cam::set(&mm, &owner, at, look, fov, ease(ms)?) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        })
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("camera", "clear", move |_, ms: Option<f64>| Ok(crate::script_cam::clear(&owner, ease(ms)?)))?;
+    let owner = vm.name().to_owned();
+    vm.function("camera", "held", move |_, ()| Ok(crate::script_cam::owner().is_some_and(|o| o == owner)))?;
+    Ok(())
+}
+
 /// A resource's scripts end: `resource_stopping` runs first, then the clip
 /// they played on our ped and what they held of our car go, so nothing asked
 /// for while stopping is left.
@@ -1276,6 +1395,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
+    crate::script_cam::release(name);
     errors
 }
 
@@ -1302,6 +1422,25 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
+    crate::script_cam::release(name);
+}
+
+/// Whether `players.me()`'s copy of the saved name must be read again: a
+/// new id (joined, or left), or a name saved since it was read.
+fn me_stale(me: Option<&(u32, String)>, id: Option<u32>, read_at: u32, changes: u32) -> bool {
+    me.map(|(id, _)| *id) != id || read_at != changes
+}
+
+#[test]
+fn the_saved_name_is_read_on_a_new_id_or_a_new_name_only() {
+    let me = (7, "Ada".to_string());
+    // The same id, no name saved since: every frame after the first.
+    assert!(!me_stale(Some(&me), Some(7), 3, 3));
+    assert!(me_stale(None, Some(7), 3, 3), "joined");
+    assert!(me_stale(Some(&me), Some(8), 3, 3), "another id");
+    assert!(me_stale(Some(&me), None, 3, 3), "left");
+    assert!(me_stale(Some(&me), Some(7), 3, 4), "a name saved");
+    assert!(!me_stale(None, None, 0, 0), "not joined: nothing to read");
 }
 
 /// Only the failing handler's new claims are lost. Never undo a release.
@@ -1549,7 +1688,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         rt.finish_change(|rt, name| rt.stop(m, name));
         {
             let mut s = rt.shared.borrow_mut();
-            s.me = view.as_ref().and_then(|v| v.id).map(|id| (id, crate::net::name(m)));
+            // The saved name is a file: read it on a new id or a new name,
+            // not every frame (it was most of the resources' time a frame).
+            let id = view.as_ref().and_then(|v| v.id);
+            let changes = crate::net::name_changes();
+            if me_stale(s.me.as_ref(), id, s.me_name, changes) {
+                s.me = id.map(|id| (id, crate::net::name(m)));
+                s.me_name = changes;
+            }
             crate::script_map::refresh(client.and(view.as_ref()).filter(|v| v.id.is_some()));
             s.view = view;
         }
@@ -1685,8 +1831,10 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             let running = |owner: &str| rt.running.contains_key(owner);
             rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, running);
         }
+        let looks = rt.placed_peds.looks(crate::outfit::preset_of);
         {
             let mut s = rt.shared.borrow_mut();
+            s.placed_looks = looks;
             if let Some(car) = s.race_seat.take() {
                 // Out of the race (left, finished): a move to its grid not
                 // yet started never comes.
@@ -3035,6 +3183,7 @@ impl Runtime {
         ped_calls(vm, m)?;
 
         seat_api(vm, &self.shared)?;
+        seat_leave(vm, m)?;
 
         let clock = m.clone();
         screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade)?;
@@ -3177,7 +3326,7 @@ impl Runtime {
         vm.function("input", "pressed", move |_, k: String| {
             let vk = key(&k).ok_or_else(|| mlua::Error::runtime(format!("no key `{k}`")))?;
             Ok(!console::is_open() && !crate::menu::is_open() && !crate::nui::captures_game_input() && !busy() && !under()
-                && (mm.key_pressed(vk) || turned(&k)))
+                && (mm.key_pressed(crate::keys::on_layout(vk)) || turned(&k)))
         })?;
         let (mm, busy, under) = (m.clone(), others_typing, covered);
         vm.function("input", "down", move |_, k: String| {
@@ -3187,7 +3336,7 @@ impl Runtime {
                 && !crate::nui::captures_game_input()
                 && !busy()
                 && !under()
-                && mm.key_down(vk))
+                && mm.key_down(crate::keys::on_layout(vk)))
         })?;
 
         let shared = self.shared.clone();
@@ -3197,7 +3346,8 @@ impl Runtime {
             let s = session.borrow();
             let latency = s.view.as_ref().and_then(|v| v.server_rtt)
                 .map(|r| r.as_millis().min(99_999) as u32);
-            to_lua(lua, &serde_json::json!({ "mode": mode, "latency": latency }))
+            let server = crate::browse::current_name();
+            to_lua(lua, &serde_json::json!({ "mode": mode, "latency": latency, "server": server }))
         })?;
         vm.function("", "me", move |lua, ()| match &shared.borrow().me {
             Some((id, name)) => to_lua(lua, &serde_json::json!({"id": id, "name": name})),
@@ -3273,6 +3423,14 @@ impl Runtime {
             let Some(ped) = game::player_ped(&mm) else { return Ok(false) };
             let held = crate::world::weapon(&mm, ped);
             Ok(held != 0 && crate::world::fill_ammo(&mm, ped, held as u32, amount))
+        })?;
+        let mm = m.clone();
+        vm.function("ammo", "count", move |_, ()| {
+            let ammo = game::player_ped(&mm).and_then(|ped| {
+                let held = crate::world::weapon(&mm, ped);
+                (held != 0).then(|| crate::world::ammo_of(&mm, ped, held as u32))?
+            });
+            Ok(ammo.map_or((None, None), |(count, most)| (Some(count), most)))
         })?;
 
         // What this player holds. Read from the game each call; nothing is kept.
@@ -3420,6 +3578,41 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         })
     })?;
     car_door_functions(vm, shared, m)?;
+    {
+        let (shared, m) = (shared.clone(), m.clone());
+        // `car.fit(looks [, remove])`: true and how many items (removals and
+        // additions) were sent to the game, or false and why. `looks` is a list of parts, or `{kit?, parts}` as
+        // `car.looks()` and the server's `car_looks` give it.
+        vm.function("car", "fit", move |lua, (looks, remove): (mlua::Table, Option<mlua::Table>)| {
+            let answer = fit_args(&looks, remove.as_ref()).and_then(|(kit, add, remove)| {
+                let sh = shared.borrow();
+                crate::damage::tools::fit(&m, sh.view.as_ref(), kit, &add, &remove)
+            });
+            fit_answer(lua, answer)
+        })?;
+    }
+    {
+        let m = m.clone();
+        // `car.looks()`: `{kit, parts = {{slot, item}, ...}}` in hex, the shape
+        // `set_car_looks` takes, or nil.
+        vm.function("car", "looks", move |lua, ()| {
+            let Some((kit, parts)) = crate::damage::tools::looks(&m) else {
+                return Ok(mlua::Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.set("kit", format!("{kit:x}"))?;
+            let list = lua.create_table()?;
+            for (slot, item) in parts {
+                list.push(lua.create_sequence_from([format!("{slot:x}"), format!("{item:x}")])?)?;
+            }
+            t.set("parts", list)?;
+            Ok(mlua::Value::Table(t))
+        })?;
+    }
+    {
+        let m = m.clone();
+        vm.function("car", "model", move |_, ()| Ok(crate::damage::tools::model(&m)))?;
+    }
     let m = m.clone();
     vm.function("car", "health", move |lua, ()| {
         let Some((body, parts)) = crate::damage::tools::health(&m) else {
@@ -3461,6 +3654,142 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
         }
         Ok(Some(t))
     })
+}
+
+/// What a script receives from `car.fit`: `true` and how many items were sent,
+/// or `false` and why (nothing at all could be sent is a why, not `true, 0`).
+fn fit_answer(lua: &mlua::Lua, answer: Result<usize, &'static str>) -> mlua::Result<(bool, mlua::Value)> {
+    Ok(match answer {
+        Ok(n) => (true, mlua::Value::Integer(n as i64)),
+        Err(why) => (false, mlua::Value::String(lua.create_string(why)?)),
+    })
+}
+
+/// `car.fit`'s arguments: an optional kit and the items to add and remove.
+/// A list entry is a hex string (an item) or a `{slot, item}` pair.
+fn fit_args(looks: &mlua::Table, remove: Option<&mlua::Table>) -> Result<(Option<u32>, Vec<u32>, Vec<u32>), &'static str> {
+    let entries = |list: &mlua::Table| -> Result<Vec<Vec<String>>, &'static str> {
+        let bad = "Each part is a hex string or a {slot, item} pair of hex strings.";
+        // Length first: a table can hold one huge string 256 times over.
+        let hash = |s: &mlua::String| -> Result<String, &'static str> {
+            if s.as_bytes().len() > "0x00000000".len() {
+                return Err(bad);
+            }
+            Ok(s.to_str().map_err(|_| bad)?.to_string())
+        };
+        if list.raw_len() > crate::damage::tools::MAX_FIT_ITEMS {
+            return Err("Too many items.");
+        }
+        let mut out = Vec::new();
+        for v in list.clone().sequence_values::<mlua::Value>() {
+            if out.len() == crate::damage::tools::MAX_FIT_ITEMS {
+                return Err("Too many items.");
+            }
+            out.push(match v.map_err(|_| bad)? {
+                mlua::Value::String(s) => vec![hash(&s)?],
+                mlua::Value::Table(t) => {
+                    let mut part = Vec::with_capacity(2);
+                    for v in t.sequence_values::<mlua::Value>() {
+                        match v {
+                            Ok(mlua::Value::String(s)) if part.len() < 2 => part.push(hash(&s)?),
+                            _ => return Err(bad),
+                        }
+                    }
+                    if part.is_empty() {
+                        return Err(bad);
+                    }
+                    part
+                }
+                _ => return Err(bad),
+            });
+        }
+        Ok(out)
+    };
+    let (kit, add) = match looks.raw_get::<mlua::Value>("parts").map_err(|_| "Give a list of parts.")? {
+        mlua::Value::Table(parts) => {
+            let kit = match looks.raw_get::<mlua::Value>("kit").map_err(|_| "The kit is a hex string.")? {
+                mlua::Value::String(k) => Some(
+                    (k.as_bytes().len() <= "0x00000000".len())
+                        .then(|| k.to_str().ok().and_then(|k| crate::damage::tools::hex_hash(&k)))
+                        .flatten()
+                        .ok_or("The kit is not up to 8 hex digits.")?,
+                ),
+                mlua::Value::Nil => None,
+                _ => return Err("The kit is a hex string."),
+            };
+            (kit, entries(&parts)?)
+        }
+        mlua::Value::Nil => {
+            // A kit that is not checked would let the items go on any car.
+            if !matches!(looks.raw_get::<mlua::Value>("kit"), Ok(mlua::Value::Nil)) {
+                return Err("A kit goes with parts: {kit = ..., parts = {...}}.");
+            }
+            (None, entries(looks)?)
+        }
+        _ => return Err("Give a list of parts."),
+    };
+    let add = crate::damage::tools::fit_items(&add)?;
+    let remove = match remove { Some(r) => crate::damage::tools::fit_items(&entries(r)?)?, None => Vec::new() };
+    Ok((kit, add, remove))
+}
+
+#[test]
+fn car_fit_takes_what_car_looks_and_car_looks_give() {
+    let lua = mlua::Lua::new();
+    let t = |code: &str| lua.load(code).eval::<mlua::Table>().unwrap();
+    // A plain list of items, and a list to remove first.
+    assert_eq!(fit_args(&t(r#"{"5945925", "0x2345c806"}"#), Some(&t(r#"{"888559ca"}"#))),
+        Ok((None, vec![0x05945925, 0x2345c806], vec![0x888559ca])));
+    // `car_looks` / `car.looks()` shape: kit and {slot, item} pairs, hex as `{:x}` writes it.
+    assert_eq!(fit_args(&t(r#"{kit = "b15d46ff", parts = {{"805d8f10", "5945925"}, {"fdb508cb", "c3a1"}}}"#), None),
+        Ok((Some(0xb15d46ff), vec![0x05945925, 0xc3a1], vec![])));
+    assert!(fit_args(&t(r#"{1234}"#), None).is_err(), "numbers are not hex strings");
+    assert!(fit_args(&t(r#"{kit = 5, parts = {}}"#), None).is_err(), "a kit as a number");
+    assert!(fit_args(&t(r#"{kit = "zz", parts = {}}"#), None).is_err(), "a kit that is not hex");
+    assert_eq!(fit_args(&t(r#"{kit = string.rep("a", 1000000), parts = {"5945925"}}"#), None),
+        Err("The kit is not up to 8 hex digits."), "a kit over 10 bytes");
+    assert!(fit_args(&t(r#"{parts = "5945925"}"#), None).is_err(), "parts that are not a list");
+    assert!(fit_args(&t(r#"{kit = "b15d46ff", "5945925"}"#), None).is_err(), "a kit beside a plain list");
+    assert!(fit_args(&t(r#"{kit = "b15d46ff"}"#), Some(&t(r#"{"888559ca"}"#))).is_err(), "a kit and only removals");
+    assert!(fit_args(&t(r#"{{"1", "2", "3"}}"#), None).is_err(), "three hashes in one part");
+    assert!(fit_args(&t(r#"{{"805d8f10", 5945925}}"#), None).is_err(), "a number in a pair");
+    assert!(fit_args(&t(r#"{{}}"#), None).is_err(), "an empty part");
+    let long = "Each part is a hex string or a {slot, item} pair of hex strings.";
+    assert_eq!(fit_args(&t(r#"{"0x123456789"}"#), None), Err(long), "an item over 10 bytes");
+    assert_eq!(fit_args(&t(r#"{{string.rep("a", 1000000), "5945925"}}"#), None), Err(long), "a slot over 10 bytes");
+    assert_eq!(fit_args(&t(r#"{"5945925"}"#), Some(&t(r#"{string.rep("a", 1000000)}"#))), Err(long), "a removal over 10 bytes");
+    assert!(fit_args(&t(r#"(function() local l = {} for i = 1, 257 do l[i] = "1" end return l end)()"#), None).is_err(), "more than 256 parts");
+}
+
+#[test]
+fn a_script_gets_false_and_why_when_car_fit_could_send_nothing() {
+    // `car.fit`'s own path after the car checks: its arguments, the calls (here
+    // refused or let through as `sent` says), and the answer handed to Lua.
+    let lua = mlua::Lua::new();
+    let fit = lua.create_function(|lua, (looks, remove, sent): (mlua::Table, Option<mlua::Table>, String)| {
+        let answer = fit_args(&looks, remove.as_ref()).and_then(|(_, add, remove)| {
+            crate::damage::tools::send_items(&add, &remove, |_, item| match sent.as_str() {
+                "all" => true,
+                "none" => false,
+                _ => item == 0x05945925,
+            })
+        });
+        fit_answer(lua, answer)
+    }).unwrap();
+    lua.globals().set("fit", fit).unwrap();
+    lua.load(r#"
+        local ok, why = fit({"5945925", "c3a1"}, {"888559ca"}, "none")
+        assert(ok == false and why == "Nothing could be sent.", "every call refused: " .. tostring(ok) .. " " .. tostring(why))
+        ok, why = fit({"5945925"}, nil, "none")
+        assert(ok == false and why == "Nothing could be sent.", "one item, refused")
+        local n
+        ok, n = fit({"5945925", "c3a1"}, {"888559ca"}, "all")
+        assert(ok == true and n == 3, "all sent: " .. tostring(n))
+        ok, n = fit({"5945925", "c3a1"}, nil, "some")
+        assert(ok == true and n == 1, "one of two sent: " .. tostring(n))
+        ok, why = fit({"zz"}, nil, "all")
+        assert(ok == false and type(why) == "string", "bad looks are still false and why")
+    "#).exec().unwrap();
 }
 
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
@@ -3833,6 +4162,23 @@ mod car_tests;
 
 #[cfg(test)]
 mod ragdoll_tests;
+
+#[cfg(test)]
+mod seat_leave_tests {
+    use super::leave_refusal;
+
+    #[test]
+    fn only_a_seated_player_free_to_move_is_asked_out() {
+        assert_eq!(leave_refusal(Some(true), false, false, None), None);
+        assert_eq!(leave_refusal(Some(false), false, false, None), Some("not in a vehicle"));
+        assert_eq!(leave_refusal(None, false, false, None), Some("no native"));
+        assert_eq!(leave_refusal(Some(true), true, false, None), Some("moving"));
+        assert_eq!(leave_refusal(Some(true), false, true, None), Some("racing"));
+        assert_eq!(leave_refusal(Some(true), false, false, Some("dead")), Some("dead"));
+        // On foot says so, whatever else holds.
+        assert_eq!(leave_refusal(Some(false), true, true, Some("dead")), Some("not in a vehicle"));
+    }
+}
 
 #[cfg(test)]
 
@@ -4498,7 +4844,7 @@ mod input_tests {
     #[test]
     fn peds_place_shares_the_games_sixty_four_with_the_race_and_other_resources() {
         let (vm, shared) = people_vm("shop", true);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None };
         let want = |n: usize| vec![one; n];
         {
             let mut s = shared.borrow_mut();
@@ -4528,7 +4874,7 @@ mod input_tests {
     fn the_race_has_the_games_sixty_four_less_what_resources_placed() {
         let mut shared = Shared::default();
         assert_eq!(shared.race_room(), 64);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None };
         shared.placed_peds.insert("shop".into(), vec![one; 30]);
         assert_eq!(shared.race_room(), 34);
         shared.placed_peds.insert("bus".into(), vec![one; 16]);
@@ -4549,7 +4895,7 @@ mod input_tests {
     #[test]
     fn a_failed_start_takes_its_people_away_and_leaves_the_others() {
         let (vm, shared) = people_vm("taxi", true);
-        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2 };
+        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2, preset: None };
         shared.borrow_mut().placed_peds.insert("bus".into(), vec![other]);
         // The first script places people; a later one fails to load.
         vm.load("first", &format!("assert(peds.place({}))", people(2, 0))).unwrap();
@@ -4569,7 +4915,7 @@ mod input_tests {
         let mut rt = Runtime::default();
         let taxi = larp_mod_api::Guid { low: 7, high: 1 };
         let bus = larp_mod_api::Guid { low: 8, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None };
         for (name, ped) in [("people-stop-taxi", taxi), ("people-stop-bus", bus)] {
             let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
             placed_peds(&vm, &rt.shared, true).unwrap();
@@ -4606,7 +4952,7 @@ mod input_tests {
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-told-test").unwrap();
         let (race_ped, shop_ped) = (larp_mod_api::Guid { low: 21, high: 1 }, larp_mod_api::Guid { low: 22, high: 1 });
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None };
         let mut placed = Placed::default();
         placed.stand("shop", want, shop_ped);
         let wants = BTreeMap::from([("shop".to_owned(), vec![want])]);
@@ -4630,7 +4976,7 @@ mod input_tests {
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-running-test").unwrap();
         let ped = larp_mod_api::Guid { low: 23, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None };
         let race = Organizers::default();
         let mut placed = Placed::default();
         // A list left behind by a resource that is not running makes no set.

@@ -1308,6 +1308,8 @@ fn pending_ped_at(model:u64,at:Vector3)->bool{
 #[derive(Debug)]
 struct Puppet {
     bullet_block: Option<BulletBlock>,
+    /// Whether this copy's moves went on (`crate::moves`).
+    moves: crate::moves::CopyMoves,
     player_spawn: PlayerSpawnProof,
     npc_spawn: NpcSpawnProof,
     model_swap: model_swap::ModelSwapTracker,
@@ -1518,7 +1520,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -3488,8 +3490,20 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         let block = BulletBlock { ped, model };
         if p.bullet_block != Some(block) && block.install(m) { p.bullet_block = Some(block); }
     }
+    // Another model punches and aims like the story character it stands for,
+    // as its player's game has it (`crate::moves`). Tried once a second, also
+    // before the health baseline, until they go on (its sex may not read yet).
+    if !npc && let Slot::Have { guid, .. } = p.ped && guid == ped {
+        let now = Instant::now();
+        if p.moves.due(ped, now) {
+            let on = crate::moves::apply_copy(m, ped);
+            p.moves.tried(on, now);
+        }
+    }
     let Some(base) = p.base else {
         world::make_fightable(m, ped);
+        // Another model punches and aims like the story character it stands
+        // for, as its player's game has it (`crate::moves`).
         p.liked = false;
         // A player's puppet has our player's max (the same kind of
         // character); an NPC its own health, as its owner's game has it.
@@ -5582,6 +5596,11 @@ struct Carried {
     asked: Instant,
     /// Carried at least until then, whatever the game's velocity reads.
     hold: Option<Instant>,
+    /// A street traffic copy's: placed less often, and only a few at once
+    /// (see [`traffic_turn`]).
+    traffic: bool,
+    /// When it was last put on its owner's place.
+    placed: Option<Instant>,
 }
 
 /// What is known of a car's carrying: whether it is carried now, when it
@@ -5679,6 +5698,49 @@ const CARRY_FROM: f32 = 60.0;
 const CARRY_KEEP: f32 = 30.0;
 /// How often the game is asked whether it moves a carried copy again.
 const CARRY_ASK: Duration = Duration::from_secs(1);
+
+/// How many street traffic copies are carried at once, at most.
+const TRAFFIC_CARRIED: usize = 8;
+/// How often a carried street traffic copy is put in place: 4 times a
+/// second. Past 60 m that is a few metres a step, where it jumped 12 to 22 m
+/// every two or three seconds (192's public server: 9,762 `frozen_far` a
+/// day, 99 % street traffic, the same car again after 3 s at the median).
+const TRAFFIC_PLACE_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrafficTurn {
+    /// Put in place this tick.
+    Place,
+    /// Carried, but not placed this tick.
+    Wait,
+    /// Not carried: too many are already.
+    No,
+}
+
+/// For a street traffic copy that [`carry_next`] would place: whether it is
+/// this tick. `new` if it isn't carried yet; `carried` street copies are.
+fn traffic_turn(new: bool, carried: usize, since_placed: Option<Duration>) -> TrafficTurn {
+    if new {
+        if carried >= TRAFFIC_CARRIED { TrafficTurn::No } else { TrafficTurn::Place }
+    } else if since_placed.is_some_and(|d| d < TRAFFIC_PLACE_EVERY) {
+        TrafficTurn::Wait
+    } else {
+        TrafficTurn::Place
+    }
+}
+
+#[test]
+fn street_traffic_is_carried_a_few_at_once_four_times_a_second() {
+    let ms = Duration::from_millis;
+    assert_eq!(traffic_turn(true, 0, None), TrafficTurn::Place);
+    assert_eq!(traffic_turn(true, TRAFFIC_CARRIED - 1, None), TrafficTurn::Place);
+    assert_eq!(traffic_turn(true, TRAFFIC_CARRIED, None), TrafficTurn::No);
+    // Already carried: the cap doesn't let it go.
+    assert_eq!(traffic_turn(false, TRAFFIC_CARRIED + 3, Some(ms(250))), TrafficTurn::Place);
+    assert_eq!(traffic_turn(false, 1, Some(ms(249))), TrafficTurn::Wait);
+    assert_eq!(traffic_turn(false, 1, Some(ms(0))), TrafficTurn::Wait);
+    assert_eq!(traffic_turn(false, 1, None), TrafficTurn::Place);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Carry {
@@ -6417,7 +6479,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // A copy the game is not moving is carried (see `carry_next`).
     if p.road_born.is_none_or(|(g, _)| g != veh) { p.road_born = Some((veh, now)); }
     {
-        let may = !protect && fresh_owner && (source == "player_copy" || watched)
+        // Street traffic too, since 194: a few at once, placed less often.
+        let traffic = source == "npc_copy" || source == "ambient_shared";
+        let may = !protect && fresh_owner && (source == "player_copy" || watched || traffic)
             && !crate::flight::floats(m, s.vehicle)
             && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
             && !retired(veh) && !crate::tp::busy();
@@ -6431,6 +6495,22 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         // The nearer of the copy and where it goes: neither is to be near us.
         let off = distance.zip(crate::far_cars::from_us(target)).map(|(a, b)| a.min(b));
         let mut step = carry_next(state, may, off, owner_mps, far, still_for, read_mps);
+        if traffic && step == Carry::Place {
+            let carried_traffic = all.iter().filter(|c| c.carried.is_some_and(|c| c.traffic)).count();
+            let since = carried.and_then(|c| c.placed).map(|t| now.saturating_duration_since(t));
+            match traffic_turn(carried.is_none(), carried_traffic, since) {
+                TrafficTurn::Place => {}
+                TrafficTurn::No => step = Carry::Leave,
+                TrafficTurn::Wait => {
+                    if let Some(i) = known { all[i].seen = now; }
+                    drop(all);
+                    p.far_since = None;
+                    p.ambient_burst = None;
+                    p.doing = "carried: the game is not moving it";
+                    return;
+                }
+            }
+        }
         // Never onto another car or someone: what is within a car's width of
         // the place but this car and who is in it.
         if step == Carry::Place && !place_clear(m, veh, driver, target) { step = Carry::Leave; }
@@ -6451,9 +6531,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
                     let again = ended.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500));
                     crate::stats::event(format!("ev=vehicle_carry src={source} car={car_id} err_m={error:.1} owner_mps={owner_mps:.1} away_m={:.0} held={}",
                         off.unwrap_or(-1.0), u8::from(again)));
-                    Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)) }
+                    Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)), traffic, placed: None }
                 });
-                if step == Carry::Ask { c.asked = now; }
+                if step == Carry::Ask { c.asked = now; } else { c.placed = Some(now); }
                 let entry = Carrying { car: veh, carried: Some(c), ended, seen: now };
                 match known { Some(i) => all[i] = entry, None => all.push(entry) }
                 drop(all);
