@@ -581,10 +581,10 @@ unsafe fn write_forced(base: usize, entity_id: u32, comp: usize, keys: &[u32], v
     }
 }
 
-/// What kind of vehicle `veh` is, for a caller that must act on road cars only
-/// (`car_tune`'s grip trim): [`VehicleClass::Road`] or [`VehicleClass::Bike`]
-/// for a live one, [`VehicleClass::Other`] for anything else that is gone or
-/// not a road vehicle, and `None` when this build is not one we can read or the
+/// What kind of vehicle `veh` is, for a caller that must act on some kinds
+/// only (`car_tune`): [`VehicleClass::Road`] or [`VehicleClass::Bike`] for a
+/// live one, [`VehicleClass::Other`] for anything else that is gone or not a
+/// road vehicle, and `None` when this build is not one we can read or the
 /// lookup failed for now (try again).
 pub fn vehicle_class(veh: Guid) -> Option<VehicleClass> {
     if !veh.is_some() || !available() {
