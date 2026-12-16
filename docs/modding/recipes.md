@@ -277,7 +277,7 @@ register_command("loaner", function(id)
     end
 end)
 ```
-## 9. Inspect the car you are driving
+## 10. Inspect the car you are driving
 In a private test resource, use /servicehood while driving your own parked,
 unlocked test car. The command checks what the game can read and opens or
 shuts the hood. The API will refuse resources that cannot write this car's
