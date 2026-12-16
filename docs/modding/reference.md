@@ -140,7 +140,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `ui.show` | `surface, columns, rows` | Boolean success. HUD unavailable while console open. Invalid surface raises. | `ui.show("left", 20, {{spans={{0,"Hi"}}}})` |
 | `ui.hide` | `surface` | Void. Only clears a panel still owned by this resource. | `ui.hide("left")` |
 | `ui.game_notice` | `kind, title, line?, seconds?` | The game's own notice: `big` (the headline in the middle, `line` under it), `toast` (a line on the right), `tip` (a box on the left), `card` (top right, `line` under the title) or `banner`. Posted next frame, in place of this resource's last one of that kind; up to 200 bytes a field, 30 s. True when this build has them; false means use `ui.notify`. An unknown kind raises. | `ui.game_notice("big", "GO!", "airport")` |
-| `map.marks` | `list` or nil | Client. This resource's marks on the map, as `race.marks` takes them: up to 20 `{x,y,z,kind,label?}`; kind `next` or `finish` (each such mark, from any resource, gets its own checkpoint beam with its blip), `after`, `grid`, `start` or `organizer` (blips); label up to 32 characters. Only this player sees them. Nil or an empty list takes them off; they go when the resource stops. All resources share the 20 the game is given, in resource-name order. Boolean: false if unsupported (show the place another way). | `map.marks({{x=1,y=2,z=3,kind="next",label="Pickup"}})` |
+| `map.marks` | `list` or nil | Client. This resource's marks on the map, as `race.marks` takes them: up to 20 `{x,y,z,kind,label?,icon?}`; kind `next` or `finish` (each such mark, from any resource, gets its own checkpoint beam with its blip), `after`, `grid`, `start`, `organizer` or `place` (blips; `place` is a plain point for anything that isn't a race); label up to 32 characters. `icon` is the sprite drawn on any kind but `next` and `finish`: its name (some are listed below the table), or its hash as a string (`"0x7FEC961B"` is the race flag); one the game doesn't have shows no picture. On the big map the game draws small blips as plain squares until you zoom in, as it does for its own shops. Builds from before `icon` ignore it and raise on `place`. Only this player sees them. Nil or an empty list takes them off; they go when the resource stops. All resources share the 20 the game is given, in resource-name order. Boolean: false if unsupported (show the place another way). | `map.marks({{x=1,y=2,z=3,kind="place",label="Guns",icon="blip_store_gun"}})` |
 | `peds.place` | `list` | Client. Stands people for this resource, as the race does for its organizers: up to 16 `{x,y,z,heading?,model}` (`heading` in degrees, 0 north, counter-clockwise; `model` a 64-bit ped model hash in hex, required). A model that cannot be classified as a person is not loaded or created. The list replaces the last one. Each game makes its own people within 120 m of its player, holds them still, unhurt and ignoring the world, and takes them away past 160 m. A person that another part of SixM has (another player's copy, a spawned one) is never taken or deleted. The game's 64 people are shared by the race and all resources. Returns `true`, or `false` and the reason: the build cannot make them, the 64 are used up, or the list changed less than a second ago (a person is made and removed with each change). The same list again does nothing, so calling it every frame is safe; changing it every frame is refused. A list of more than 16, or a missing or bad value, raises. They go when the resource stops, fails to start or you leave the server. | `peds.place({{x=0,y=6,z=30,heading=90,model="0c612b03bf8bde40"}})` |
 | `peds.clear` | none | Client. Takes away every person this resource placed. Always `true`; never refused, so a script can call it at any time. | `peds.clear()` |
 | `health.set` | `n` | Client. Sets this player's own health to `n`, a number from 0 to 100000, capped at the character's maximum. A number above 0 is at least 1, so only `0` kills. Returns the health read back, or false in story mode, during a race, when the character's maximum cannot be read, or on a player who is dead, except `health.set(0)`, which leaves them dead and returns 0 (use `health.revive` to bring them back). `0` kills: the death is reported as any other (the server gets `died`), and the automatic respawn follows unless a resource holds it. A number out of range (negative, NaN, huge) raises. | `health.set(50)` |
@@ -166,6 +166,12 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `text.get` | `label` | The words the game shows for the label now, or nil. | `text.get("26806143")` |
 | `text.label` | `words` | A new label of this resource's own with these words: its hash (8 hex digits). | `text.label("Open rides")` |
 | `text.hash` | `name` | A label name's hash (8 hex digits), or nil. | `text.hash("SETTINGS")` |
+
+Names that work as `icon`, read off the game's own map with `blipstyle list` (build 1.0.2.1) and recovered from
+their hashes: `blip_ambient_atm`, `blip_ambient_bar`, `blip_ambient_bus_stop`, `blip_ambient_charge_station`,
+`blip_car`, `blip_location_train_station`, `blip_store_bar`, `blip_store_barber`, `blip_store_clothes`,
+`blip_store_convenience`, `blip_store_electronics`, `blip_store_food`, `blip_store_gas_station`, `blip_store_gun`,
+`blip_store_pawn`, `blip_store_tattoo`.
 
 Surfaces: `left`/`menu` or `hud`/`right`. Width clamped to 4–120 columns. Up to 40 rows like `{band="title", spans={{0,"Score","good"}}}`. Bands: plain (default), title, selected, rule, head. First 32 spans per row: column 0–200, text up to 200 characters, optional colour (text, heading, dim, value, good, warn, accent, red or `{r,g,b}` with channels 0–255). Prefer ASCII for the fallback renderer.
 
@@ -578,7 +584,17 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleClass` | `v` | List estimate, unknown model 1, no model 0. | `GetVehicleClass(v)` |
 | `GetVehicleNumberPlateText` | `v` | Fixed empty string. | `GetVehicleNumberPlateText(v)` |
 | `GetVehicleNumberPlateTextIndex` | `v` | Fixed 0. | `GetVehicleNumberPlateTextIndex(v)` |
+| `GetVehicleFuelLevel` | `v` | Local resource value for a known car, starts at 100; returns 0 for an invalid handle. Not engine fuel. | `GetVehicleFuelLevel(v)` |
+| `SetVehicleFuelLevel` | `v, level` | Updates this resource's value, clamped to 0-100; no wire update or fuel consumption. | `SetVehicleFuelLevel(v, 42.5)` |
 | `IsVehiclePreviouslyOwnedByPlayer` | `v` | Fixed false. | `IsVehiclePreviouslyOwnedByPlayer(v)` |
+| `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
+| `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
+| `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |
+| `RemoveBlip` | `id` | Removes this resource's marker. Remaining markers go on stop. | `RemoveBlip(id)` |
+| `SetBlipScale` | `id, scale` | Title point-marker scale, from 0.1 to 4. | `SetBlipScale(id, 0.8)` |
+| `SetBlipSprite` | `id, sprite` | Only the known title race sprite hash is supported; GTA V sprite indices are not translated. | `SetBlipSprite(id, 0x7FEC961B)` |
+| `SetBlipColour` | `id, colour` | Unsupported colour table; no change. | `SetBlipColour(id, 1)` |
+| `SetBlipAlpha` | `id, alpha` | Unsupported transparency; no change. | `SetBlipAlpha(id, 128)` |
 | `IsPauseMenuActive` | none | Boolean title overlay state. | `IsPauseMenuActive()` |
 | `GetGamePool` | `name` | Handle list within 424 m for CVehicle or CPed. CObject and unknown pools empty. | `GetGamePool("CPed")` |
 | `FindFirstVehicle` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstVehicle()` |
