@@ -62,13 +62,29 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("moderation/resource.toml", include_str!("../resources/moderation/resource.toml")),
     ("moderation/client.luau", include_str!("../resources/moderation/client.luau")),
     ("moderation/server.luau", include_str!("../resources/moderation/server.luau")),
+    ("crews/resource.toml", include_str!("../resources/crews/resource.toml")),
+    ("crews/server.luau", include_str!("../resources/crews/server.luau")),
+    ("crews/client.luau", include_str!("../resources/crews/client.luau")),
     ("crash/resource.toml", include_str!("../resources/crash/resource.toml")),
     ("crash/server.luau", include_str!("../resources/crash/server.luau")),
+    ("events/resource.toml", include_str!("../resources/events/resource.toml")),
+    ("events/server.luau", include_str!("../resources/events/server.luau")),
+    ("events/client.luau", include_str!("../resources/events/client.luau")),
     ("flight/resource.toml", include_str!("../resources/flight/resource.toml")),
     ("flight/server.luau", include_str!("../resources/flight/server.luau")),
+    ("garage/resource.toml", include_str!("../resources/garage/resource.toml")),
+    ("garage/cars.luau", include_str!("../resources/garage/cars.luau")),
+    ("garage/server.luau", include_str!("../resources/garage/server.luau")),
+    ("garage/client.luau", include_str!("../resources/garage/client.luau")),
     ("god/resource.toml", include_str!("../resources/god/resource.toml")),
     ("god/server.luau", include_str!("../resources/god/server.luau")),
     ("god/client.luau", include_str!("../resources/god/client.luau")),
+    ("passive/resource.toml", include_str!("../resources/passive/resource.toml")),
+    ("passive/server.luau", include_str!("../resources/passive/server.luau")),
+    ("passive/client.luau", include_str!("../resources/passive/client.luau")),
+    ("jobs/resource.toml", include_str!("../resources/jobs/resource.toml")),
+    ("jobs/server.luau", include_str!("../resources/jobs/server.luau")),
+    ("jobs/client.luau", include_str!("../resources/jobs/client.luau")),
     ("playerblips/resource.toml", include_str!("../resources/playerblips/resource.toml")),
     ("playerblips/client.luau", include_str!("../resources/playerblips/client.luau")),
     ("race/resource.toml", include_str!("../resources/race/resource.toml")),
@@ -78,6 +94,9 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("save/resource.toml", include_str!("../resources/save/resource.toml")),
     ("save/server.luau", include_str!("../resources/save/server.luau")),
     ("save/client.luau", include_str!("../resources/save/client.luau")),
+    ("sprint/resource.toml", include_str!("../resources/sprint/resource.toml")),
+    ("sprint/server.luau", include_str!("../resources/sprint/server.luau")),
+    ("sprint/client.luau", include_str!("../resources/sprint/client.luau")),
     ("stats/resource.toml", include_str!("../resources/stats/resource.toml")),
     ("stats/server.luau", include_str!("../resources/stats/server.luau")),
     ("traffic/resource.toml", include_str!("../resources/traffic/resource.toml")),
@@ -143,6 +162,10 @@ pub struct Config {
     fluxer: FluxerConfig,
     #[serde(default)]
     admin_tag: AdminTagConfig,
+    /// `[console]`: who may use the F9 console's tools (each family "all",
+    /// "admin" or "off"; all by default).
+    #[serde(default)]
+    console: larp_net::proto::ConsoleAccess,
 }
 
 /// `[admin_tag]`: what admins show before their name in chat.
@@ -238,6 +261,11 @@ struct ListConfig {
 }
 
 impl Config {
+    /// `[console]`: who may use the F9 console's tools.
+    pub fn console(&self) -> larp_net::proto::ConsoleAccess {
+        self.console
+    }
+
     /// `[admin_tag]` checked: a colour it can't read or a word that is
     /// empty, too long or has control characters stops the start.
     pub fn admin_tag(&self) -> Result<AdminTag, String> {

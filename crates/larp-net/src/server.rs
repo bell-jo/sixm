@@ -119,6 +119,9 @@ pub struct ServerOptions {
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
+    /// `[console]`: who may use the F9 console's tools (all, by default).
+    /// The server refuses a closed `share` and `drop` itself.
+    pub console: crate::proto::ConsoleAccess,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -211,7 +214,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
     }
 }
 
@@ -645,6 +648,11 @@ impl ObjectRelay {
 }
 
 struct Hub {
+    /// [`ServerOptions::console`].
+    console: crate::proto::ConsoleAccess,
+    /// Cars a server script made (`spawn_car`): no player may drop one,
+    /// whoever drives it now.
+    script_cars: std::collections::HashSet<u32>,
     held: bool,
     /// [`ServerOptions::wanted`].
     wanted: bool,
@@ -688,6 +696,16 @@ struct Hub {
     /// Zones whose games share none of their own people, traffic and parked
     /// cars: only what players and scripts put there is seen in one.
     quiet_zones: std::collections::BTreeSet<u32>,
+    /// Where a new player starts, as the last script to set it asked.
+    start_zone: Option<StartZone>,
+}
+
+/// A server script's choice of the zone new players start in. `holder` is
+/// the resource's token: only it takes the choice back.
+struct StartZone {
+    holder: Arc<()>,
+    zone: u32,
+    own: bool,
 }
 
 impl Hub {
@@ -727,6 +745,7 @@ impl Hub {
     }
 
     fn remove_object(&mut self, id: u32) -> Option<NetObject> {
+        self.script_cars.remove(&id);
         self.grants.remove(&id);
         self.object_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
@@ -1093,6 +1112,47 @@ fn subscribed_passenger(vehicle: Option<u32>, parent: Option<u32>, reported_at: 
 fn owner_driving(h: &Hub, o: &NetObject) -> bool {
     o.kind == ObjectKind::Vehicle && h.peers.get(&o.owner).is_some_and(|p|
         p.driver_hold.is_some_and(|(id,at)| id == o.id && at.elapsed() < Duration::from_secs(2)))
+}
+
+/// Whether a car's owner sits at its wheel by their last state (2 s or
+/// newer), driving or not yet: seated there, engine off, or the driving flag
+/// not come yet. The near tie of #391: a pilot sat down, and a second player
+/// boarding a second later took the helicopter, as the pilot's "driving" had
+/// not reached the server. The owner keeps a car they sit at the wheel of; a
+/// friend still drives the owner's car while the owner rides as a passenger.
+fn owner_at_wheel(h: &Hub, o: &NetObject) -> bool {
+    o.kind == ObjectKind::Vehicle && h.peers.get(&o.owner).is_some_and(|p| at_wheel(
+        p.seat_parent == Some(o.id), p.seat, p.raw_pose.map(|(at, t)| (at, t.elapsed())),
+        p.car.map(|(model, _, seat, t)| (model, seat, t.elapsed())), o.model, o.pos))
+}
+
+/// [`owner_at_wheel`] from the owner's last state: in this very car (its
+/// seat link) at seat -1, or, where the link isn't settled yet, in a car of
+/// this model at seat -1 within a few metres of it.
+fn at_wheel(linked: bool, seat: i8, pose: Option<([f32; 3], Duration)>, car: Option<(u64, i8, Duration)>,
+            model: u64, at: [f32; 3]) -> bool {
+    let fresh = |t: Duration| t < Duration::from_secs(2);
+    let Some((pos, _)) = pose.filter(|(_, t)| fresh(*t)) else { return false };
+    (linked && seat == -1)
+        || car.is_some_and(|(m, s, t)| m == model && s == -1 && fresh(t) && dist(pos, at) <= 6.0)
+}
+
+#[test]
+fn a_take_is_refused_while_the_owner_sits_at_the_wheel() {
+    let s = Duration::from_secs;
+    let here = Some(([0.0; 3], s(0)));
+    // Seated as the pilot, driving or not.
+    assert!(at_wheel(true, -1, here, None, 7, [1.0, 0.0, 0.0]));
+    // Seated, the link not settled: the same model, right there.
+    assert!(at_wheel(false, 0, here, Some((7, -1, s(0))), 7, [3.0, 0.0, 0.0]));
+    // A passenger owner lets a friend drive.
+    assert!(!at_wheel(true, 0, here, Some((7, 0, s(0))), 7, [1.0, 0.0, 0.0]));
+    // Got out, or not heard from: the car may go.
+    assert!(!at_wheel(false, crate::proto::NO_SEAT, here, None, 7, [1.0, 0.0, 0.0]));
+    assert!(!at_wheel(true, -1, Some(([0.0; 3], s(2))), None, 7, [1.0, 0.0, 0.0]));
+    // Another car of the same model elsewhere.
+    assert!(!at_wheel(false, -1, here, Some((7, -1, s(0))), 7, [30.0, 0.0, 0.0]));
+    assert!(!at_wheel(false, -1, here, Some((8, -1, s(0))), 7, [1.0, 0.0, 0.0]));
 }
 
 // A parked tag describes creation, not current occupancy. A fresh exact
@@ -1604,6 +1664,46 @@ impl Handle {
         moved
     }
 
+    /// Sets the zone new players start in (`zone`, or `zone` + their ID
+    /// with `own`) for the resource `holder`; the last to set it holds it.
+    /// 0 without `own` is the default: everyone starts in zone 0. False,
+    /// and nothing changed, when `own` could not give the next player a zone.
+    pub fn set_join_zone(&self, holder: &Arc<()>, zone: u32, own: bool) -> bool {
+        let mut h = hub(&self.hub);
+        if own && zone.checked_add(h.next_id).is_none() {
+            return false;
+        }
+        let before = h.start_zone.as_ref().map(|s| (s.zone, s.own));
+        h.start_zone = (zone != 0 || own).then(|| StartZone {
+            holder: holder.clone(),
+            zone,
+            own,
+        });
+        drop(h);
+        // A script may call this often: only a change is worth a log line.
+        if before != (zone != 0 || own).then_some((zone, own)) {
+            (self.log)(format!(
+                "new players start in zone {zone}{}",
+                if own { " + their number" } else { "" }
+            ));
+        }
+        true
+    }
+
+    /// Takes back `holder`'s choice of the zone new players start in, if it
+    /// still holds it (a later resource's stays).
+    pub fn stop_join_zone(&self, holder: &Arc<()>) {
+        let mut h = hub(&self.hub);
+        if h.start_zone
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.holder, holder))
+        {
+            h.start_zone = None;
+            drop(h);
+            (self.log)("new players start in zone 0 again".to_owned());
+        }
+    }
+
     /// Whether the games in `zone` share their own people, traffic and
     /// parked cars with each other (they do until told otherwise). Off, a
     /// zone shows only what players and scripts put there: a race's track
@@ -1613,6 +1713,11 @@ impl Handle {
         let gone = hub(&self.hub).set_zone_ambient(zone, on);
         (self.log)(format!("zone {zone}: the games' own people and cars are {}{}", if on { "shared" } else { "not shared" },
             if gone.is_empty() { String::new() } else { format!(" ({} taken away)", gone.len()) }));
+    }
+
+    /// `[console]`: who may use the F9 console's tools here.
+    pub fn console(&self) -> crate::proto::ConsoleAccess {
+        hub(&self.hub).console
     }
 
     /// A shared car `ahead` metres in front of player `owner`, theirs to
@@ -1628,6 +1733,7 @@ impl Handle {
         (self.log)(said);
         let msg = msg?;
         let ServerMsg::Object { object } = &msg else { return None };
+        hub(&self.hub).script_cars.insert(object.id);
         Some(object.id)
     }
 
@@ -1759,11 +1865,14 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         script_looks: VecDeque::new(),
         script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
+        start_zone: None,
         event_limit: options.event_limit,
         character_names,
         fluxer: options.fluxer.clone().map(Arc::new),
         resources: BTreeMap::new(),
         held: options.held,
+        console: options.console,
+        script_cars: Default::default(),
         wanted: options.wanted,
         idle: options.idle,
         compact_voice: options.compact_voice,
@@ -1975,6 +2084,7 @@ async fn keep(shared: Shared, log: Log) {
                     100.0 * l.lost_packets as f64 / l.sent_packets.max(1) as f64, l.cwnd as f64 * 8e-6 / l.rtt.as_secs_f64().max(0.001))
             }).collect();
             if !lines.is_empty() { log(format!("lines: interval_s={:.2} {}", world_sent.elapsed().as_secs_f64(), lines.join("; "))); }
+            if let Some(line) = crate::pose_change::take() { log(line); }
             world_sent = Instant::now();
             let h = hub(&shared);
             h.tell_world(h.world_now());
@@ -2250,6 +2360,29 @@ fn relay_encodes_once_only_with_listeners() {
     });
 }
 
+/// The pattern the docs give for several radios on one Radio key: the chosen
+/// channel by `"radio"`, the rest by `"listen"`.
+#[test]
+fn one_radio_key_reaches_only_the_chosen_channel() {
+    use VoiceHow::{Listen, Radio, Talk};
+    let (police, ems) = (1, 2);
+    let officer = [(police, Radio), (ems, Listen)];
+    let on_police = [(police, Talk)];
+    let on_ems = [(ems, Talk)];
+    assert!(channel_carries(&officer, &on_police, true), "the key reaches the chosen net");
+    assert!(!channel_carries(&officer, &on_ems, true), "and not the one they only listen to");
+    assert!(!channel_carries(&officer, &on_police, false), "no key, no one");
+    assert!(!channel_carries(&officer, &on_ems, false));
+    // They still hear both: every word hears the whole channel.
+    assert!(channel_carries(&on_police, &officer, false));
+    assert!(channel_carries(&on_ems, &officer, false));
+    // Switching the choice is a join with the other words.
+    let switched = [(police, Listen), (ems, Radio)];
+    assert!(!channel_carries(&switched, &on_police, true));
+    assert!(channel_carries(&switched, &on_ems, true));
+    assert!(on_radio(&officer) && on_radio(&switched));
+}
+
 #[test]
 fn a_channel_carries_a_frame_by_the_talkers_word() {
     use VoiceHow::{Listen, Radio, Talk};
@@ -2413,6 +2546,42 @@ fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
         && follower.pos.zip(leader.pos).is_some_and(|(pf, pl)| follower_ambient_overlap(pf, pl, at))
 }
 
+/// Why player `id`'s `msg` is refused by `[console]`: a line for the log,
+/// and one for them. None: it goes on as before.
+///
+/// A player's `Spawn` is the console's `share` (a server script's car is
+/// made by the server, not this way). Their `Remove` of a car a script made
+/// is always refused, as is one of a car made by `share` where they may not
+/// use the car tools. Street, parked and NPC objects are untouched.
+fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> Option<(String, &'static str)> {
+    if !matches!(msg, ClientMsg::Spawn { .. } | ClientMsg::Remove { .. }) { return None; }
+    // The admins before the hub, as a join takes them: never the other way round.
+    let who = hub(shared).peers.get(&id).map(|p| (p.info.key.clone(), p.fluxer.clone()));
+    let is = who.is_some_and(|(key, fluxer)| {
+        is_admin(&roles.read().unwrap_or_else(|e| e.into_inner()), &key, fluxer.as_ref())
+    });
+    let h = hub(shared);
+    let admin = || is;
+    let closed = |admin: bool| match h.console.cars {
+        crate::proto::Access::All => None,
+        crate::proto::Access::Admin if admin => None,
+        crate::proto::Access::Admin => Some("Only this server's admins can use the console's car tools."),
+        crate::proto::Access::Off => Some("This server has turned off the console's car tools."),
+    };
+    match msg {
+        ClientMsg::Spawn { .. } => closed(admin()).map(|tell| (format!("#{id} may not share a car here ([console] cars)"), tell)),
+        ClientMsg::Remove { object } if h.script_cars.contains(object) =>
+            Some((format!("#{id} may not remove object {object}: a server script's car"), "A car a server script made can't be dropped.")),
+        ClientMsg::Remove { object } => {
+            let made = h.objects.get(object).is_some_and(|o| o.kind == ObjectKind::Vehicle
+                && o.street.is_none() && o.parked_source.is_none() && o.tag == 0);
+            if !made { return None; }
+            closed(admin()).map(|tell| (format!("#{id} may not remove object {object} ([console] cars)"), tell))
+        }
+        _ => None,
+    }
+}
+
 /// Player `id` asks for something with a shared object: an answer to log,
 /// and what to tell everyone.
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
@@ -2463,6 +2632,9 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
             if h.objects.get(&object).is_some_and(|o| owner_driving(&h, o)) {
                 return (String::new(), None);
+            }
+            if let Some(owner) = h.objects.get(&object).filter(|o| owner_at_wheel(&h, o)).map(|o| o.owner) {
+                return (format!("#{id} may not take object {object}: #{owner} sits at its wheel"), None);
             }
             let Some(claimant) = h.peers.get(&id) else { return (String::new(), None) };
             let Some((near,stamp))=claimant.raw_pose else {return (String::new(),None)};
@@ -2942,6 +3114,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             guest_key(&nonce, h.character_names.is_some() || h.whitelist.requires_identity(),
                 h.peers.values().any(|p| p.claimed_key == claimed_key))?
         };
+        let console_admin = is_admin(&admins, &key, account.as_ref());
         drop(admins);
         // The pre-proof check is only a fast rejection. Reserve under this
         // lock together with admission, after proving the player's identity.
@@ -2952,15 +3125,27 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // claiming a name, allocating an ID or disturbing a reconnect.
         // Only a still-held peer can pass its zone to its replacement.
         // The numeric ID outlives a real departure; the zone must not.
+        // The ID comes first: a zone of their own is built from it. It is
+        // only taken (below) once nothing can refuse the player any more.
+        let next_id = h.ids.get(&key).copied().unwrap_or(h.next_id);
         let held = h.ids.get(&key).and_then(|id| h.peers.get(id));
-        let zone = join_zone(&key, held.map(|p| (p.info.key.as_str(), p.zone)));
+        let start = h.start_zone.as_ref().map(|s| (s.zone, s.own));
+        let zone = join_zone(
+            &key,
+            held.map(|p| (p.info.key.as_str(), p.zone)),
+            start,
+            next_id,
+        )
+        .ok_or("there is no zone left to start you in")?;
         let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
         let bits = welcome_bits(mod_v1, h.wanted, h.compact_voice);
+        let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
-            id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
+            console: Some(console),
+            id: next_id, players: others, world: h.world_now(),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
         };
@@ -3169,6 +3354,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     // of a client runs on when its game hangs.
     let mut moved: Option<Instant> = None;
     let mut idle = Idle::new(hub(&shared).idle);
+    // The last compact pose this player sent, for crate::pose_change.
+    let mut last_pose: Option<bytes::Bytes> = None;
     let mut heard = Instant::now();
     let ended = loop {
         tokio::select! {
@@ -3450,6 +3637,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(s) = heard { s.respawned(&me); }
                     }
                     m @ (ClientMsg::Spawn { .. } | ClientMsg::Share { .. } | ClientMsg::Take { .. } | ClientMsg::Remove { .. }) => {
+                        // The console's `share` and `drop`, where `[console]` closes them.
+                        if let Some((said, tell)) = console_refusal(&shared, &roles, id, &m) {
+                            log(said);
+                            send_to(&shared, id, ServerMsg::Notice { text: tell.into() });
+                            continue;
+                        }
                         let (said, _) = object_msg(&shared, id, m);
                         if !said.is_empty() {
                             log(said);
@@ -3493,6 +3686,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
                     if let Some((_, seq, pose)) = crate::proto::decode_pose(&bytes) {
+                        // Counted before the idle filter: what the game sends.
+                        if let Some(c) = crate::compact_pose::pack(&crate::proto::encode_pose(id, seq, pose)) {
+                            crate::pose_change::note(last_pose.as_deref(), &c);
+                            last_pose = Some(c);
+                        }
                         // Standing still: one now and then (crate::idle).
                         let beat = match idle.pose(&bytes, Instant::now()) {
                             Go::Hold => continue,
@@ -3738,10 +3936,20 @@ fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Opti
     (bits != 0).then_some(bits)
 }
 
-fn join_zone(key: &str, held: Option<(&str, u32)>) -> u32 {
-    match held {
-        Some((owner, zone)) if owner == key => zone,
-        _ => 0,
+/// The zone a connection starts in: the one a still-held connection with the
+/// same key is in, else the server's `start` choice (`n`, or `n + id` for a
+/// zone of their own), else 0. None when `n + id` does not fit.
+fn join_zone(
+    key: &str,
+    held: Option<(&str, u32)>,
+    start: Option<(u32, bool)>,
+    id: u32,
+) -> Option<u32> {
+    match (held, start) {
+        (Some((owner, zone)), _) if owner == key => Some(zone),
+        (_, Some((zone, true))) => zone.checked_add(id),
+        (_, Some((zone, false))) => Some(zone),
+        _ => Some(0),
     }
 }
 
@@ -3837,6 +4045,7 @@ fn a_server_for_its_own_build_turns_every_other_away() {
 fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
     use crate::proto::{MAX_MESSAGE, VehicleLooks, checked_body};
     let envelope = |objects| ServerMsg::Welcome {
+        console: Some(crate::proto::console::ALL),
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
         same_build: None,
@@ -4015,9 +4224,31 @@ mod object_window_tests {
 #[test]
 fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
     let held = Some(("original", 1007));
-    assert_eq!(join_zone("original", held), 1007);
-    assert_eq!(join_zone("replacement", held), 0);
-    assert_eq!(join_zone("original", None), 0);
+    assert_eq!(join_zone("original", held, None, 4), Some(1007));
+    assert_eq!(join_zone("replacement", held, None, 4), Some(0));
+    assert_eq!(join_zone("original", None, None, 4), Some(0));
+}
+
+#[test]
+fn a_chosen_start_zone_is_for_new_connections_only() {
+    let held = Some(("original", 1007));
+    // A still-held connection keeps its zone, whatever the server chose since.
+    assert_eq!(join_zone("original", held, Some((50, true)), 4), Some(1007));
+    assert_eq!(
+        join_zone("replacement", held, Some((50, false)), 4),
+        Some(50)
+    );
+    assert_eq!(
+        join_zone("replacement", held, Some((50, true)), 4),
+        Some(54)
+    );
+    assert_eq!(join_zone("new", None, Some((0, true)), 9), Some(9));
+    // `n + id` that does not fit gives no zone.
+    assert_eq!(join_zone("new", None, Some((u32::MAX, true)), 1), None);
+    assert_eq!(
+        join_zone("new", None, Some((u32::MAX, false)), 1),
+        Some(u32::MAX)
+    );
 }
 
 #[cfg(test)]
@@ -4058,7 +4289,7 @@ mod car_looks_tests {
         assert_eq!(upload.parts, full.parts[..64]);
         assert_eq!(upload.parts[0], (VEHICLE_LOOKS_SLOT_LIVERY, 500));
         assert!(!upload.parts_complete);
-        let mut hello = ServerMsg::Welcome { id: 3, players: vec![], world: World::default(),
+        let mut hello = ServerMsg::Welcome { console: None, id: 3, players: vec![], world: World::default(),
             objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
             mod_v1: None, vehicle_looks: Some(true), same_build: None };
         project_looks(&mut hello, old);

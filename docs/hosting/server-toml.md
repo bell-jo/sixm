@@ -4,7 +4,7 @@
 
 Edit the file in the working folder, then restart. A matching command-line flag wins.
 Use `--config other.toml` to select a different file; it must exist. Unknown keys
-stop startup. Put top-level settings **before** `[list]`, `[fluxer]` and `[admin_tag]`.
+stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]` and `[admin_tag]`.
 
 Defaults below mean **key omitted**. The [template](../../apps/sixm-server/server.toml)
 written by `sixm-server init` makes three important choices: home, **32** players
@@ -33,7 +33,7 @@ without a file asks for visibility and name, then writes the setup.
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `compact_voice` | boolean | true | true/false: send games that decode Opus and agree to it only the Opus part of each voice frame, about a quarter of the voice bytes (`--no-compact-voice` turns it off). With `false`, or with games and servers from before it, wideband games get each frame whole (8 kHz and Opus), as before. Games without Opus get the 8 kHz part either way. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
-| `idle_heartbeat` | boolean | true | true/false: a player standing still (body and place unchanged) is passed on 4-5 times a second instead of about 20; the first change goes at once. Saves about a fifth of the server's upload with a few players standing about. `false` (or `--no-idle-heartbeat`) passes on every update, as before. Needs no client update; takes effect on restart. | `false` |
+| `idle_heartbeat` | boolean | true | true/false: a player standing still (body and place unchanged) is passed on 4-5 times a second instead of about 20; the first change goes at once. A player standing in the game's idle animation, or sitting in a car, gets every other pose (aiming, shooting and the like at once), and a sitting player's state goes as a still one's while car, seat and driver inputs stay the same. Saves about a fifth of the server's upload with a few players standing about. `false` (or `--no-idle-heartbeat`) passes on every update, as before. Needs no client update; takes effect on restart. | `false` |
 | `people` | number | 1.0 | Free roam pedestrian cap, 0 to 1 (`--people`). Both caps need updated clients and servers. `ambient = false` overrides them. | `0.8` |
 | `resources` | string | `"resources"` | Resource directory path. A missing folder means no resources, including chat. | `"resources"` |
 | `update_resources` | boolean | true | true/false: a newer build updates the default resources it ships, except files you changed ([Updating a server](updates.md#the-default-resources)). false: it only adds missing files, as before. | `false` |
@@ -105,6 +105,29 @@ starting the new server, or have each admin type `/tag off`.
 | `admin_tag.color` | string | `"red"` | `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `white`, `grey`, or `"#rrggbb"`. | `"#3080ff"` |
 | `admin_tag.brackets` | boolean | true | true: `[Admin]`. false: `Admin`. An admin's `/tag brackets on` or `off` changes it for every admin and is kept over this; `/tag brackets default` goes back to it. | `false` |
 | `admin_tag.bold` | boolean | false | true: the tag is bold (the plain text overlay, without the browser helper, shows the colour only). | `true` |
+
+## The console's tools
+
+The optional `[console]` table: who may use each family of the F9 console's
+tools. Each is `"all"` (every player, the default: as before), `"admin"` (the
+keys in `admins.txt`, as for `/kick`) or `"off"`. Everyday commands and reads
+(`players`, `objects`, `report`, `nui status`, `ride`) always stay open.
+
+The server refuses a closed `share` and `drop` itself, whatever the game
+says, and nobody drops a car a server script made (`spawn_car`), whoever
+drives it. The other families run in the player's own game, which refuses
+them when the server says so: a changed game could still use them on its own
+screen, but nothing of theirs reaches the server. A player made an admin
+while playing gets the console's tools at their next join. Scripts read it
+with `console_access(id)` on the server and `console_access()` on the client.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `console.cars` | string | `"all"` | `car`, `share`, `directcars`, `drop`. The server refuses `share` and `drop` itself. | `"admin"` |
+| `console.people` | string | `"all"` | `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`. | `"admin"` |
+| `console.moves` | string | `"all"` | SixM's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
+| `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
+| `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
 
 ## A welcome message and your own blocked names
 

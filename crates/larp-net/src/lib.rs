@@ -19,6 +19,7 @@ mod compact_pose;
 mod compact_state;
 mod feed;
 mod idle;
+mod pose_change;
 pub mod fluxer;
 pub mod group_slots;
 pub mod host_release;
@@ -67,6 +68,7 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1652,6 +1654,56 @@ mod tests {
         drop((a, server));
     }
 
+    /// `[console] cars = "admin"`: a player who isn't an admin can't share a
+    /// car or drop one made by `share`, and nobody drops a script's car; an
+    /// admin can share. The welcome says which families each may use.
+    #[test]
+    fn a_server_keeps_the_consoles_car_tools_for_its_admins() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let admin_key = Identity::generate().unwrap();
+        let roles = std::sync::Arc::new(std::sync::RwLock::new([admin_key.public_hex()].into_iter().collect()));
+        let console = proto::ConsoleAccess { cars: proto::Access::Admin, ..Default::default() };
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, console, ..Default::default() };
+        let server = rt.block_on(server::start_with_admins(options, None, roles, |l| eprintln!("server: {l}"))).unwrap();
+        let (addr, handle) = (server.addr.to_string(), server.handle());
+        let admin = Client::connect(&addr, "ada", admin_key).unwrap();
+        let player = Client::connect(&addr, "pat", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&admin, |v| v.id.is_some()).id.unwrap();
+        let ip = wait_for(&player, |v| v.id.is_some() && v.players.len() == 1).id.unwrap();
+        assert_eq!(admin.view().console, Some(proto::console::ALL));
+        assert_eq!(player.view().console, Some(proto::console::ALL & !proto::console::CARS));
+
+        // Refused, with a plain line, and nothing made.
+        player.spawn_object(ObjectKind::Vehicle, 7, [0.0; 3], 0.0);
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut told = false;
+        while !told && Instant::now() < until {
+            told = player.events().iter().any(|e| matches!(e, Event::Notice(t) if t.contains("admins can use the console's car tools")));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(told, "the player is told why");
+        // The admin's car is made, and seen by both.
+        admin.spawn_object(ObjectKind::Vehicle, 8, [0.0; 3], 0.0);
+        let car = *wait_for(&player, |v| v.objects.len() == 1).objects.keys().next().unwrap();
+        assert!(player.view().objects.values().all(|o| o.owner == ia && o.model == 8), "only the admin's");
+
+        // A script's car, given to the player: they drive it, but can't drop it.
+        player.send_state(PlayerState { seq: 1, pos: [10.0, 0.0, 0.0], ..PlayerState::default() });
+        let until = Instant::now() + Duration::from_secs(5);
+        let script_car = loop {
+            if let Some(id) = handle.spawn_car(ip, 9, 6.0) { break id; }
+            assert!(Instant::now() < until, "no place for the script's car");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        wait_for(&player, |v| v.objects.contains_key(&script_car));
+        player.remove_object(script_car);
+        admin.remove_object(car);
+        wait_for(&player, |v| !v.objects.contains_key(&car));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(player.view().objects.contains_key(&script_car), "a script's car stays");
+        drop((rt, server));
+    }
+
     /// An object is its maker's; only the owner's states pass; when the
     /// owner leaves it goes to the player nearest it; a player near it can
     /// take it.
@@ -2280,7 +2332,9 @@ mod tests {
         let rid=wait_for(&rider,|v|v.players.len()==2).id.unwrap();
         driver.spawn_object(ObjectKind::Vehicle,99,[0.;3],0.);
         let car=wait_for(&observer,|v|!v.objects.is_empty()).objects.into_values().next().unwrap();
-        let ride=|seq,parent,x|rider.send_state(PlayerState{seq,seat:0,vehicle:99,seat_parent:parent,
+        // A second apart by the rider's clock: a sitting rider's states saying
+        // nothing new go only once the gap would grow too long (crate::idle).
+        let ride=|seq:u32,parent,x|rider.send_state(PlayerState{seq,time:seq*1000,seat:0,vehicle:99,seat_parent:parent,
             pos:[x,0.,0.],flags:flags::IN_VEHICLE,..Default::default()});
         let seen=|seq|wait_for(&observer,|v|v.states.get(&rid).is_some_and(|(s,_)|s.seq==seq)).states[&rid].0;
         ride(1,car.id,0.); assert_eq!(seen(1).seat_parent,car.id);
@@ -2897,4 +2951,156 @@ mod tests {
         }
         drop(a);
     }
+
+    /// A server that has chosen a start zone keeps new players out of zone 0:
+    /// nobody there is told they joined, and their own Welcome holds nobody
+    /// from there. Zone 0 is back with `set_join_zone(0)`, and a script's
+    /// `set_zone` moves them in as before.
+    #[test]
+    fn a_chosen_start_zone_keeps_new_players_out_of_zone_0() {
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let holder = Arc::new(());
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        a.spawn_object(ObjectKind::Vehicle, 7, [0.0; 3], 0.0);
+        wait_for(&a, |v| v.objects.len() == 1);
+
+        assert!(h.set_join_zone(&holder, 50, false));
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let vb = wait_for(&b, |v| v.id.is_some());
+        let ib = vb.id.unwrap();
+        assert_eq!(h.zone(ib), Some(50));
+        assert!(
+            vb.players.is_empty() && vb.objects.is_empty(),
+            "b's Welcome holds nobody from zone 0: {vb:?}"
+        );
+
+        // Zone 0 again: the next player is told about alice only, and alice,
+        // who hears of them, never heard of bob (the same stream, in order).
+        h.stop_join_zone(&holder);
+        let c = Client::connect(&addr, "cara", Identity::generate().unwrap()).unwrap();
+        let vc = wait_for(&c, |v| v.id.is_some());
+        let ic = vc.id.unwrap();
+        assert_eq!(h.zone(ic), Some(0));
+        assert_eq!(
+            vc.players.keys().copied().collect::<Vec<_>>(),
+            vec![ia],
+            "{vc:?}"
+        );
+        let va = wait_for(&a, |v| v.players.contains_key(&ic));
+        assert!(!va.players.contains_key(&ib), "a never heard of b: {va:?}");
+        assert!(
+            b.view().players.is_empty(),
+            "b, in zone 50, sees nobody from zone 0"
+        );
+
+        // The script that placed them moves them on, as it does today.
+        assert!(h.set_zone(ib, 0));
+        assert!(
+            wait_for(&a, |v| v.players.contains_key(&ib))
+                .players
+                .contains_key(&ib)
+        );
+        let vb = wait_for(&b, |v| v.players.len() == 2 && v.objects.len() == 1);
+        assert_eq!((vb.players.len(), vb.objects.len()), (2, 1), "{vb:?}");
+    }
+
+    /// `own`: each new player gets a zone of their own, `n` + their number,
+    /// and one that would not fit is refused.
+    #[test]
+    fn a_start_zone_of_their_own_is_the_number_plus_the_id() {
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let holder = Arc::new(());
+        assert!(
+            !h.set_join_zone(&holder, u32::MAX, true),
+            "n + id overflows"
+        );
+        assert!(h.set_join_zone(&holder, 1000, true));
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let vb = wait_for(&b, |v| v.id.is_some());
+        let ib = vb.id.unwrap();
+        assert_eq!((h.zone(ia), h.zone(ib)), (Some(1000 + ia), Some(1000 + ib)));
+        assert!(
+            vb.players.is_empty(),
+            "alone in a zone of their own: {vb:?}"
+        );
+        // 0 is today's behaviour, also without own.
+        assert!(h.set_join_zone(&holder, 0, false));
+        let c = Client::connect(&addr, "cara", Identity::generate().unwrap()).unwrap();
+        let ic = wait_for(&c, |v| v.id.is_some()).id.unwrap();
+        assert_eq!(h.zone(ic), Some(0));
+    }
+
+    /// A player who comes back while their place is held keeps the zone
+    /// they were in, not the start zone; one who left for good is new.
+    #[test]
+    fn a_reconnect_keeps_its_zone_whatever_the_start_zone_is() {
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let holder = Arc::new(());
+        assert!(h.set_join_zone(&holder, 2000, true));
+        let key = Identity::generate().unwrap();
+        let join = || {
+            Client::connect(
+                &addr,
+                "returning",
+                Identity::from_pkcs8(key.pkcs8()).unwrap(),
+            )
+            .unwrap()
+        };
+        let a = join();
+        let id = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        assert_eq!(h.zone(id), Some(2000 + id));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h.set_zone(id, 5) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(h.set_join_zone(&holder, 3000, false));
+        a.close_for_now();
+        let b = join();
+        assert_eq!(wait_for(&b, |v| v.id.is_some()).id, Some(id));
+        assert_eq!(h.zone(id), Some(5), "held: the zone it was in");
+        b.close();
+        let end = Instant::now() + Duration::from_secs(5);
+        while h.zone(id).is_some() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let c = join();
+        assert_eq!(wait_for(&c, |v| v.id.is_some()).id, Some(id));
+        assert_eq!(h.zone(id), Some(3000), "gone for good: new");
+    }
+
+    /// The last resource to set the start zone holds it; one that did not
+    /// set it last cannot take it back, and it is 0 again when the holder does.
+    #[test]
+    fn only_the_last_to_set_the_start_zone_gives_it_up() {
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let (first, second) = (Arc::new(()), Arc::new(()));
+        let zone_of_next = |name: &str| {
+            let c = Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+            let id = wait_for(&c, |v| v.id.is_some()).id.unwrap();
+            (h.zone(id), c)
+        };
+        assert!(h.set_join_zone(&first, 10, false));
+        assert!(h.set_join_zone(&second, 20, false));
+        h.stop_join_zone(&first);
+        let (zone, _a) = zone_of_next("alice");
+        assert_eq!(zone, Some(20), "the first stopping leaves the second's");
+        h.stop_join_zone(&second);
+        let (zone, _b) = zone_of_next("bob");
+        assert_eq!(zone, Some(0));
+        // Setting 0 gives up what another held.
+        assert!(h.set_join_zone(&first, 10, false));
+        assert!(h.set_join_zone(&second, 0, false));
+        let (zone, _c) = zone_of_next("cara");
+        assert_eq!(zone, Some(0));
+    }
+
 }
