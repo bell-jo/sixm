@@ -397,7 +397,8 @@ pub fn road_only(class: Option<VehicleClass>) -> Result<(), &'static str> {
 
 /// Rule 11: whether SixM set this car's velocity or moved it since `seen` (a
 /// spawn, a teleport, a race reset): then the velocity jumped by SixM's hand and
-/// the reading is dropped. Both are [`world::write_stamp`]s.
+/// the reading is dropped. Both are [`world::write_stamp`]s of the car the trim
+/// follows, the one thing [`world::watch`] counts writes for.
 pub fn we_moved_it(seen: u64, now: u64) -> bool {
     seen != now
 }
@@ -434,8 +435,12 @@ pub struct Frame {
 
 impl Slide {
     /// Rule 12: the trim stops. Nothing was put on the car, so nothing is put
-    /// back; it only forgets what it saw.
+    /// back; it only forgets what it saw, and SixM's writes are no longer
+    /// counted for it.
     pub fn release(&mut self) {
+        if self.car.is_some() {
+            world::watch(None);
+        }
         *self = Slide::default();
     }
 
@@ -444,13 +449,15 @@ impl Slide {
         self.car
     }
 
-    /// Takes up `car`; a different one starts clean.
+    /// Takes up `car`; a different one starts clean, and from now on SixM's
+    /// writes to it (and to nothing else) are counted for rule 11.
     fn follow(&mut self, car: Guid) {
         if self.car != Some(car) {
             *self = Slide {
                 car: Some(car),
                 ..Slide::default()
             };
+            world::watch(Some(car));
         }
     }
 }
@@ -727,6 +734,7 @@ pub fn forget() {
     KIND.with_borrow_mut(|k| *k = Kind::default());
     FAKE.set(None);
     FAKE_HANDBRAKE.set(None);
+    world::watch(None);
 }
 
 #[cfg(test)]
