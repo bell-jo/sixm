@@ -182,6 +182,10 @@ struct Args {
     /// Don't let a newer build update the default resources it ships (only missing files are written).
     #[arg(long)]
     no_update_resources: bool,
+    #[arg(long, default_value_t = 512)]
+    stream_player_kib: u32,
+    #[arg(long, default_value_t = 4096)]
+    stream_server_kib: u32,
     /// A player's public key (hex) that may run restricted commands; repeatable.
     #[arg(long)]
     admin: Vec<String>,
@@ -530,7 +534,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -963,6 +967,7 @@ fn serve(
     (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
     (resource_dir, admins, admin_tag): (std::path::PathBuf, Admins, config::AdminTag),
+    rates: (u32, u32),
     own_peds: bool,
     held: bool,
     (wanted, compact_voice, idle): (bool, bool, bool),
@@ -1002,6 +1007,7 @@ fn serve(
         if server.addr.port() != bind.port() && bind.port() != 0 {
             println!("{} UDP port {} is in use on this PC: using {} instead", stamp(), bind.port(), server.addr.port());
         }
+        server.handle().streams().rates(rates);
         server.set_own_peds(own_peds);
         restart::started();
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
