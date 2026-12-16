@@ -1392,6 +1392,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     let errors = vm.fire("resource_stopping", &[]);
     crate::anim::release(name);
     crate::car_lights::release(name);
+    crate::car_keys::release(name);
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
@@ -1419,6 +1420,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     shared.borrow_mut().release_failed_start(name);
     crate::anim::release(name);
     crate::car_lights::release(name);
+    crate::car_keys::release(name);
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
@@ -3707,6 +3709,8 @@ fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
 /// false when we do not drive a car or a race has it. A resource's hold goes
 /// when it stops, and when we leave the driver's seat. `car.lights()` reads
 /// the car's lights, or nil. Both are cheap to call every frame.
+/// `car.key_locked()`, `car.unlock_keys()` and `car.lock_keys()` are the
+/// game's key lock on the car we are in (see `car_keys`).
 fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
     let (mm, owner) = (m.clone(), vm.name().to_owned());
     vm.function("car", "lights", move |lua, opts: Option<Table>| {
@@ -3741,6 +3745,24 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
             _ => return Err(mlua::Error::runtime("car.engine: true, false, or nil to release")),
         };
         Ok(crate::car_lights::ask_engine(&mm, &owner, on))
+    })?;
+    // The game's key lock on the car we are in. Nothing is held but the two
+    // clears after an unlock, which go when the resource stops.
+    let mm = m.clone();
+    vm.function("car", "key_locked", move |_, ()| Ok(crate::car_keys::locked(&mm)))?;
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("car", "unlock_keys", move |_, ()| {
+        Ok(match crate::car_keys::unlock_keys(&mm, &owner) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        })
+    })?;
+    let mm = m.clone();
+    vm.function("car", "lock_keys", move |_, ()| {
+        Ok(match crate::car_keys::lock_keys(&mm) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        })
     })
 }
 
@@ -4011,6 +4033,9 @@ mod seat_leave_tests {
 #[cfg(test)]
 
 mod door_tests;
+
+#[cfg(test)]
+mod key_tests;
 
 #[cfg(test)]
 mod input_tests {
