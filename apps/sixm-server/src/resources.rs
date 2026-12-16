@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
-use mlua::{Lua, Value, Variadic};
+use mlua::{Lua, LuaSerdeExt, Value, Variadic};
 use serde::Deserialize;
 use sixm_script::{Json, Limits, Vm, to_json};
 
@@ -349,6 +349,158 @@ fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem:
         ));
     }
     Ok(bundle)
+}
+
+pub(crate) fn check_declarations(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => return vec![format!("resources: {e}")],
+    };
+    let real_root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(e) => return vec![format!("resources: {e}")],
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        match entry.and_then(|e| e.file_type().map(|kind| (e, kind))) {
+            Ok((entry, kind)) if kind.is_dir() => dirs.push(entry.path()),
+            Err(e) => out.push(format!("resources: {e}")),
+            _ => {}
+        }
+    }
+    dirs.sort();
+    for dir in dirs {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { continue };
+        if !dir.canonicalize().is_ok_and(|path| path.starts_with(&real_root)) {
+            out.push(format!("{name}: resource directory is outside the configured folder"));
+            continue;
+        }
+        let plain = dir.join("resource.toml");
+        let fx_file = fivem::file(&dir);
+        if !plain.exists() && fx_file.is_none() { continue; }
+        if !good_name(name) {
+            out.push(format!("{name}: invalid resource name"));
+            continue;
+        }
+        let loaded = if let Some(file) = fx_file {
+            checked_asset(&dir, file).and_then(|_| fivem::load_for_check(&dir, file))
+                .map(|(m, fx)| (m, Some(fx)))
+        } else {
+            checked_asset(&dir, "resource.toml").and_then(|p| {
+                let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+                toml::from_str::<Manifest>(&text).map_err(|e| e.to_string())
+            }).map(|m| (m, None))
+        };
+        let (manifest, fx) = match loaded {
+            Ok(ok) => ok,
+            Err(e) => {
+                out.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        out.extend(fx.iter().flat_map(|fx| &fx.notes).map(|s| format!("{name}: {s}")));
+        if let Err(e) = manifest.voice_policy(name) {
+            out.push(format!("{name}: {e}"));
+        }
+        let declared = out.len();
+        if let Err(e) = check_client_declaration(&manifest) {
+            out.extend(e.into_iter().map(|s| format!("{name}: {s}")));
+        }
+        let bundle_paths = manifest.client_scripts.iter().chain(&manifest.files)
+            .chain(&manifest.ui_page).chain(fx.iter().flat_map(|fx| &fx.texts))
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut raw_bytes = 0u64;
+        for path in &bundle_paths {
+            match checked_asset(&dir, path).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+                Ok(meta) => raw_bytes = raw_bytes.saturating_add(meta.len()),
+                Err(e) => out.push(format!("{name}: {path}: {e}")),
+            }
+        }
+        if raw_bytes > larp_net::proto::MAX_BUNDLE as u64 {
+            out.push(format!("{name}: raw client files exceed the bundle limit"));
+        }
+        // Check the same encoding/aggregate limits and UTF-8 as runtime,
+        // without installing resources or running their scripts. Don't
+        // allocate for files already known oversized or outside the root.
+        if out.len() == declared
+            && let Err(e) = client_bundle(name, &dir, &manifest, fx.as_ref())
+        {
+            out.push(format!("{name}: {e}"));
+        }
+        for path in manifest.server_scripts.iter().collect::<std::collections::BTreeSet<_>>() {
+            // NUI files may be binary even when also declared as scripts.
+            // Every server script needs its own bounded text validation.
+            if let Err(e) = checked_asset(&dir, path).and_then(|p| {
+                let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+                use std::io::Read as _;
+                let mut bytes = Vec::new();
+                f.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > 4 * 1024 * 1024 {
+                    return Err("server source exceeds the preflight read limit".into());
+                }
+                std::str::from_utf8(&bytes).map_err(|_| "server source is not UTF-8".to_owned())?;
+                Ok(())
+            })
+            {
+                out.push(format!("{name}: {path}: {e}"));
+            }
+        }
+    }
+    out
+}
+
+fn check_client_declaration(manifest: &Manifest) -> Result<(), Vec<String>> {
+    use sixm_script::nui;
+    let mut out = Vec::new();
+    for path in manifest.files.iter().chain(&manifest.client_scripts) {
+        if path.eq_ignore_ascii_case(nui::INDEX) || path.eq_ignore_ascii_case(sixm_script::fivem::INDEX) {
+            out.push(format!("{path}: reserved NUI metadata filename"));
+        }
+    }
+    if let Some(page) = &manifest.ui_page {
+        if nui::mime_for(page) != Some("text/html; charset=utf-8") || !nui::valid_path(page) {
+            out.push(format!("{page}: NUI ui_page must be a local HTML file"));
+        }
+        let mut seen = HashSet::new();
+        for path in std::iter::once(page).chain(manifest.files.iter().filter(|p| *p != page)) {
+            if !nui::valid_path(path) || !seen.insert(path.to_ascii_lowercase()) {
+                out.push(format!("{path}: unsupported or duplicate NUI asset path"));
+            }
+        }
+        if seen.len() > nui::MAX_FILES {
+            out.push("too many NUI assets".into());
+        }
+    }
+    if out.is_empty() { Ok(()) } else { Err(out) }
+}
+
+#[test]
+fn preflight_reports_all_static_client_declaration_errors() {
+    let manifest: Manifest = toml::from_str(r#"
+        client_scripts = [".SIXM-FIVEM-V1"]
+        files = ["paint.png", "PAINT.PNG", "../other.png"]
+        ui_page = "wrong.txt"
+    "#).unwrap();
+    let errors = check_client_declaration(&manifest).unwrap_err();
+    assert!(errors.iter().any(|e| e.contains("reserved")));
+    assert!(errors.iter().any(|e| e.contains("ui_page")));
+    assert!(errors.iter().any(|e| e.contains("PAINT.PNG")));
+    assert!(errors.iter().any(|e| e.contains("../other.png")));
+}
+
+fn checked_asset(dir: &Path, relative: &str) -> Result<PathBuf, String> {
+    let root = dir.canonicalize().map_err(|e| e.to_string())?;
+    let real = inside(dir, relative)?.canonicalize().map_err(|e| e.to_string())?;
+    if !real.starts_with(root) || !real.is_file() {
+        return Err("not a file within the resource directory".into());
+    }
+    if matches!(relative, "resource.toml" | "fxmanifest.lua" | "__resource.lua")
+        && real.metadata().map_err(|e| e.to_string())?.len() > 4 * 1024 * 1024
+    {
+        return Err("resource manifest larger than 4 MiB".into());
+    }
+    Ok(real)
 }
 
 /// A resource's name: what its folder is called, plain.
@@ -808,7 +960,11 @@ impl Host {
         })?;
         let h = self.handle.clone();
         vm.function("", "players", move |lua, ()| {
-            let list: Vec<Json> = h.players().iter().map(|p| player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id))).collect();
+            let list: Vec<Json> = h.players().iter().map(|p| {
+                let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
+                with_weapon(&mut j, h.weapon(p.id));
+                j
+            }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
         })?;
         if vm.name() == "moderation" {
@@ -840,7 +996,11 @@ impl Host {
         }
         let h = self.handle.clone();
         vm.function("", "player", move |lua, id: u32| match h.player(id) {
-            Some((p, pos)) => sixm_script::to_lua(lua, &player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id))),
+            Some((p, pos)) => {
+                let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
+                with_weapon(&mut j, h.weapon(id));
+                sixm_script::to_lua(lua, &j)
+            }
             None => Ok(Value::Nil),
         })?;
         let h = self.handle.clone();
@@ -874,6 +1034,24 @@ impl Host {
         })?;
         let h = self.handle.clone();
         vm.function("", "remove_object", move |_, object: u32| Ok(h.remove_object(object)))?;
+        let h = self.handle.clone();
+        vm.function("", "set_car_looks", move |lua, (object, looks): (u32, Value)| {
+            let set = lua
+                .from_value::<CarLooks>(looks)
+                .map_err(|_| "give {kit, parts = {{slot, item}, ...}, dirt}, hashes as hex strings")
+                .and_then(CarLooks::checked);
+            Ok(match set.and_then(|set| h.set_car_looks(object, set)) {
+                Ok(_) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
+        let h = self.handle.clone();
+        vm.function("", "car_looks", move |lua, object: u32| {
+            match h.car_looks(object) {
+                Some(looks) => sixm_script::to_lua(lua, &car_looks_json(&looks)),
+                None => Ok(Value::Nil),
+            }
+        })?;
         let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let h = self.handle.clone();
@@ -961,6 +1139,70 @@ impl Host {
     }
 }
 
+/// What a script gives `set_car_looks`. Hashes are hex strings, as a script's
+/// number cannot hold every one; `dirt` runs from 0 (clean) to 1, and the
+/// stored dirt stays when it is left out. The kit is needed: a game fits
+/// nothing for a kit that is not the model's own.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CarLooks {
+    kit: Option<String>,
+    parts: Vec<(String, String)>,
+    dirt: Option<f64>,
+}
+
+impl CarLooks {
+    fn checked(self) -> Result<larp_net::proto::VehicleLooks, &'static str> {
+        let hash = |text: &str| {
+            let digits = text.strip_prefix("0x").unwrap_or(text);
+            if digits.is_empty() || digits.len() > 8 {
+                return None;
+            }
+            u32::from_str_radix(digits, 16).ok()
+        };
+        let Some(kit) = self.kit.as_deref().map(hash) else {
+            return Err("a kit is needed");
+        };
+        let Some(kit) = kit else {
+            return Err("a hash is not up to 8 hex digits");
+        };
+        if self.parts.len() > larp_net::MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for (slot, item) in &self.parts {
+            let (Some(slot), Some(item)) = (hash(slot), hash(item)) else {
+                return Err("a hash is not up to 8 hex digits");
+            };
+            parts.push((slot, item));
+        }
+        let dirt = match self.dirt {
+            Some(d) if (0.0..=1.0).contains(&d) => Some((d * 255.0).round() as u8),
+            Some(_) => return Err("dirt is a number from 0 to 1"),
+            None => None,
+        };
+        Ok(larp_net::proto::VehicleLooks {
+            kit,
+            parts,
+            dirt_level: dirt,
+            ..Default::default()
+        })
+    }
+}
+
+/// The looks `car_looks` hands a script, in the shape `set_car_looks` takes.
+fn car_looks_json(looks: &larp_net::proto::VehicleLooks) -> Json {
+    let hex = |v: u32| Json::from(format!("{v:x}"));
+    let mut out = serde_json::json!({
+        "kit": hex(looks.kit),
+        "parts": looks.parts.iter().map(|&(slot, item)| Json::from(vec![hex(slot), hex(item)])).collect::<Vec<_>>(),
+    });
+    if let Some(dirt) = looks.dirt_level {
+        out["dirt"] = Json::from(f64::from(dirt) / 255.0);
+    }
+    out
+}
+
 /// `world.set_traffic` and `world.set_people`: true, or false and why.
 fn set_density(
     handle: &Handle,
@@ -1024,6 +1266,15 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
         None => {}
     }
     j
+}
+
+/// `weapon`: the hash of what the player's last state said they hold, as hex
+/// like the weapons resource's names. Their game's claim; absent when none is
+/// known. Only `player` and `players` carry it, as with `car`.
+fn with_weapon(player: &mut Json, weapon: Option<u64>) {
+    if let Some(w) = weapon {
+        player["weapon"] = Json::String(format!("{w:08x}"));
+    }
 }
 
 #[cfg(test)]
