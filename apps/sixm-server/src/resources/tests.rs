@@ -240,6 +240,79 @@ fn another_resource_joins_players_to_voice_channels() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A script reads the weapon a player holds from `player(id).weapon` and
+/// `players()`: hex, as their last state said it, absent when none is known.
+#[test]
+fn scripts_read_the_weapon_a_player_holds() {
+    let root = std::env::temp_dir().join(format!("sixm-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("held")).unwrap();
+    std::fs::write(root.join("held/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    let script = r#"register_command("held", function(src, args)
+    local of = tonumber(args[1])
+    local listed = nil
+    for _, p in ipairs(players()) do if p.id == of then listed = p.weapon end end
+    net.emit(src, "held:is", tostring(player(of).weapon), tostring(listed))
+end)
+"#;
+    std::fs::write(root.join("held/server.luau"), script).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let _host = Resources::start(&server, root.clone(), Admins::default(), |_| {});
+    let handle = server.handle();
+    let join = |name: &str| {
+        let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
+        until("joined", || c.view().id.is_some());
+        c
+    };
+    let (asker, holder) = (join("asker"), join("holder"));
+    let holder_id = holder.view().id.unwrap();
+    // What `player(id).weapon` and the `players()` entry gave for `holder`.
+    let ask = || {
+        asker.command(&format!("held {holder_id}"));
+        let mut answer = None;
+        until("an answer", || {
+            for e in asker.events() {
+                if let Event::Script { name, args } = e {
+                    if name == "held:is" {
+                        answer = Some((args[0].as_str().unwrap().to_owned(), args[1].as_str().unwrap().to_owned()));
+                    }
+                }
+            }
+            answer.is_some()
+        });
+        answer.unwrap()
+    };
+    let nothing = || ("nil".to_owned(), "nil".to_owned());
+    assert_eq!(ask(), nothing(), "no state yet");
+    holder.send_state(PlayerState { seq: 1, weapon: 0x362c_337e, ..PlayerState::default() });
+    until("the weapon", || handle.weapon(holder_id).is_some());
+    assert_eq!(ask(), ("362c337e".to_owned(), "362c337e".to_owned()), "hex, no prefix, in both");
+    // Their game can say any 64 bits; a Lua number could not hold them, so it is text.
+    holder.send_state(PlayerState { seq: 2, weapon: u64::MAX, ..PlayerState::default() });
+    until("any bits", || handle.weapon(holder_id) == Some(u64::MAX));
+    assert_eq!(ask().0, "ffffffffffffffff");
+    holder.send_state(PlayerState { seq: 3, weapon: 0, ..PlayerState::default() });
+    until("none known", || handle.weapon(holder_id).is_none());
+    assert_eq!(ask(), nothing(), "0 is none known: absent");
+    drop((asker, holder));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Only `player` and `players` carry the weapon: a player record built
+/// without it, as the events' are, has none, and nothing is added for 0.
+#[test]
+fn the_weapon_is_added_only_where_it_is_read() {
+    let info = larp_net::PlayerInfo { id: 3, name: "n".into(), key: "k".into(), fluxer: None };
+    let mut record = player_json(&info, None, Some(0), None, None);
+    assert!(record.get("weapon").is_none(), "an event's record");
+    with_weapon(&mut record, None);
+    assert!(record.get("weapon").is_none(), "none known");
+    with_weapon(&mut record, Some(0x362c_337e));
+    assert_eq!(record["weapon"], json!("362c337e"));
+}
+
 /// The client script with the game's functions stood in for: what it drew
 /// and sent.
 #[derive(Default)]
@@ -1271,6 +1344,128 @@ fn a_lost_connection_neither_exposes_a_running_scene_nor_keeps_an_ended_one() {
     drop((again, back, more));
     a.emit("sixm:scene", vec![json!(false)]);
     until("the cutscene is over", || server.zone(on) == Some(1));
+}
+
+/// `set_car_looks` and `car_looks` from a resource: what a script sets is
+/// what everyone is told, and every refusal says why.
+#[test]
+fn a_resource_sets_a_cars_looks_and_reads_them_back() {
+    let root = std::env::temp_dir().join(format!("sixm-looks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("looks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("resource.toml"),
+        "version = \"1.0\"\nserver_scripts = [\"server.luau\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        register_command("paint", function(src, args)
+            local looks = { kit = "5", parts = { { "fdb508cb", "c3a1" }, { "0x8cb81681", "2002" } }, dirt = 0.5 }
+            local how = args[2]
+            if how == "hash" then looks.parts[1][2] = "zz"
+            elseif how == "long" then looks.kit = "123456789"
+            elseif how == "dirt" then looks.dirt = 2
+            elseif how == "typo" then looks.part, looks.parts = looks.parts, nil
+            elseif how == "shape" then looks = 3
+            elseif how == "twice" then looks.parts[2][2] = "c3a1"
+            elseif how == "slots" then looks.parts[2][1] = "fdb508cb"
+            elseif how == "nokit" then looks.kit = nil
+            elseif how == "zerokit" then looks.kit = "0"
+            elseif how == "preset" then looks.preset = "9"
+            elseif how == "empty" then looks = {}
+            elseif how == "many" then
+                looks.parts = {}
+                for i = 1, 65 do looks.parts[i] = { string.format("%x", i), string.format("%x", i) } end
+            end
+            print("paint", set_car_looks(tonumber(args[1]), looks))
+        end)
+        register_command("readback", function(src, args)
+            local l = car_looks(tonumber(args[1]))
+            if not l then return print("readback none") end
+            print("readback", l.kit, #l.parts, l.parts[1][1], l.parts[1][2], l.parts[2][1], l.parts[2][2], string.format("%.2f", l.dirt))
+        end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        max_players: 8,
+        ..Default::default()
+    };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+        l.lock().unwrap().push(line)
+    });
+    let a = Client::connect(
+        &server.addr.to_string(),
+        "painter",
+        Identity::generate().unwrap(),
+    )
+    .unwrap();
+    until("joined", || a.view().id.is_some());
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [0.0; 3], 0.0);
+    until("a car", || !server.objects().is_empty());
+    let car = server.objects()[0].id;
+    let say = |line: String| {
+        lines.lock().unwrap().clear();
+        r.console(&line);
+        let said = lines.lock().unwrap().join("\n");
+        said
+    };
+
+    assert!(say(format!("readback {car}")).contains("readback none"));
+    assert!(say(format!("paint {car}")).contains("paint true"));
+    // Hashes come back as hex, paint first, dirt as the number it was.
+    let back = say(format!("readback {car}"));
+    assert!(
+        back.contains("readback 5 2 fdb508cb c3a1 8cb81681 2002 0.50"),
+        "{back}"
+    );
+    until("the owner is told", || {
+        a.view()
+            .objects
+            .get(&car)
+            .and_then(|o| o.looks.as_ref())
+            .is_some_and(|l| l.kit == 5)
+    });
+    // What they hand back is what they were given: an equal set is no revision.
+    assert!(say(format!("paint {car}")).contains("paint true"));
+    assert_eq!(server.handle().car_looks(car).map(|l| l.version), Some(1));
+
+    for (how, why) in [
+        ("hash", "a hash is not up to 8 hex digits"),
+        ("long", "a hash is not up to 8 hex digits"),
+        ("dirt", "dirt is a number from 0 to 1"),
+        ("typo", "give {kit, parts"),
+        ("shape", "give {kit, parts"),
+        ("preset", "give {kit, parts"),
+        ("twice", "an item is listed twice"),
+        ("slots", "a slot is listed twice"),
+        ("nokit", "a kit is needed"),
+        ("zerokit", "a kit is needed"),
+        ("empty", "a kit is needed"),
+        ("many", "too many parts"),
+    ] {
+        let said = say(format!("paint {car} {how}"));
+        assert!(
+            said.contains("paint false") && said.contains(why),
+            "{how}: {said}"
+        );
+    }
+    let said = say("paint 9999".into());
+    assert!(
+        said.contains("paint false") && said.contains("no such object"),
+        "{said}"
+    );
+    assert_eq!(
+        server.handle().car_looks(car).map(|l| l.version),
+        Some(1),
+        "no refusal changed the car"
+    );
+    a.close();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
