@@ -44,6 +44,7 @@ mod native_guards;
 mod limp_guard;
 mod native_task_order;
 mod car_doors;
+mod car_tune;
 mod damage;
 mod discord;
 mod paint_factory;
