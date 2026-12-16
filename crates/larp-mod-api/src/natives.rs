@@ -456,7 +456,7 @@ pub mod decorator {
     pub const DECOR_SET_INT: u64 = 0xad59f6f01770b280;
     /// `bool DECOR_SET_STRING(Entity entity, uint32_t name, uint32_t value_hash)`
     ///
-    /// title+0x3CDA300. Takes a 32-bit value (a string's hash, as GTA V stores string decorators), not a
+    /// title+0x3CDA300. Takes a 32-bit value (a string's hash, as FiveM stores string decorators), not a
     /// string. Returned true on a type-2 name but _DECOR_GET_STRING read 0: the right type number is not
     /// known yet.
     ///
@@ -1696,7 +1696,7 @@ pub mod misc {
     /// title+0x3E920D0. joaat('rain') = 0x54A69840 (with true,true,true,0.0,false,false and
     /// _SET_WEATHER_TYPE_FROZEN(true)) gave rain at once; the game then reports 0x2F55E2BE from
     /// _GET_NEXT/_PREV_WEATHER_TYPE_HASH_NAME. Free roam started on 0x93874CE2 -> 0x2ADBAD80 (names
-    /// unknown; not GTA V's).
+    /// unknown; not FiveM's).
     pub const SET_WEATHER_TYPE: u64 = 0x01f6a4a5a6e8b0e5;
     /// `void SET_WIND_SPEED(float p0)`
     pub const SET_WIND_SPEED: u64 = 0x23fb56602ff3d27d;
@@ -2198,7 +2198,7 @@ pub mod ped {
     /// `Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset)`
     ///
     /// title+0x4BCBF70. A bone TAG, looked up safely: an unknown tag gives the entity's own position (no
-    /// fault). GTA V's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved
+    /// fault). FiveM's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved
     /// under 2 cm between crouched and standing, so it is not a crouch signal.
     pub const GET_PED_BONE_COORDS: u64 = 0xbf1794b1e83f8039;
     /// `int GET_PED_BONE_INDEX(Ped ped, int boneTag)`
@@ -4207,12 +4207,15 @@ pub mod vehicle {
     pub const CLEAR_VEHICLE_EXCLUSIVE_DRIVERS: u64 = 0xd7d7c7a6864e6652;
     /// `void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset)`
     ///
-    /// title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit preset
-    /// hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the preset
-    /// lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known yet, so
-    /// remote looks never drive it.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// Live 192, driver in own stopped car: with a preset of the model it changes the kit and the preset
+    /// reads back, and the number of fitted items stays the same. Bison 1800 0x2f56bea2: kit b15d46ff ->
+    /// 70612be3 (sheriff truck, no rear bumper). coquette4 0xa5088879: kit c5d61e8b -> 40aaa8f5 (Capri
+    /// police car, black). Tempesta 0x1f500350: kit c26db349 -> badbdc96 (body not drawn). A spec hash is
+    /// not a preset: 0x70612be3 (joaat bison1800_police_spec) read back preset 0x7e01062a and gave another
+    /// stock look. title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit
+    /// preset hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the
+    /// preset lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known
+    /// yet, so remote looks never drive it.
     pub const _APPLY_VEHICLE_PRESET_BY_HASH: u64 = 0x6641a3e95c5a9bcf;
     /// `void _ADD_MOD_ITEM_TO_VEHICLE(Vehicle vehicle, uint32_t item)`
     ///
@@ -4220,12 +4223,15 @@ pub mod vehicle {
     /// on the vehicle's mod component, in place of the item in its slot. Returns nothing: only a read of
     /// the fitted items shows whether it took. Live 1.0.2.1 (docs/vehicle-paint-sync.md): one paint item on
     /// a stopped, empty car with a matching kit read back changed. sixm checks each item's slot in the
-    /// local catalog first and writes only to stopped, empty cars.
+    /// local catalog first and writes only to stopped, empty cars. Live build 192: car.fit fitted a
+    /// 156-item police '19 Buffalo build on the driver's own stopped car with the driver in it, and the
+    /// look changed at once.
     pub const _ADD_MOD_ITEM_TO_VEHICLE: u64 = 0xf8d9720ab9633c40;
     /// `void _REMOVE_MOD_ITEM_FROM_VEHICLE(Vehicle vehicle, uint32_t item)`
     ///
     /// title+0x4A8CF40 -> worker +0x4AA5360 (IDA on 1.0.2.1). Reads a vehicle guid and a fitted item key
-    /// and takes the item off the mod component. Returns nothing. sixm does not call it yet.
+    /// and takes the item off the mod component. Returns nothing. car.fit calls it for its remove list,
+    /// before adding; not yet checked in the game on its own.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
     pub const _REMOVE_MOD_ITEM_FROM_VEHICLE: u64 = 0xbaf45734dd937c4e;
@@ -4456,7 +4462,7 @@ pub mod weapon {
     /// Not live-tested: IDA only (argument slots from tools/natives/sigs.py). title+0x4A87E00. Unnamed in
     /// the database. Reaches the same core as the weapon-collection native and returns the weapon. Slots:
     /// ped guid (q q), weapon hash (i, 32-bit, see _GET_DEFAULT_UNARMED_WEAPON_HASH), ammo (i), u64, int.
-    /// Live 2026-12-08: with GTA V's pistol hash (0x1B06D571) it returned 0x2837B0008 but
+    /// Live 2026-12-08: with FiveM's pistol hash (0x1B06D571) it returned 0x2837B0008 but
     /// HAS_PED_GOT_WEAPON stayed false (that hash may not be a weapon here; HAS_PED_GOT_WEAPON is true for
     /// the unarmed hash 0x5595784F). Later the same night: also fails with real weapon hashes from the
     /// weapon table, on an NPC and on the player. Use _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR instead.

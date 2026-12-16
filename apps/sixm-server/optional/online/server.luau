@@ -40,10 +40,11 @@ end
 
 local function report(id, s, old, why)
     if key_of(id) ~= s.owner then return end
-    local rank = level_of(s.xp)
+    local rank, into = level_of(s.xp)
     net.emit(id, "wallet:balance", s.cash)
     net.emit(id, "online:notice", {
         cash=s.cash, xp=s.xp, rank=rank, why=why,
+        into=into, need=step_of(rank), top=rank >= C.max_level,
         gained=old and s.cash ~= old.cash and s.cash - old.cash or nil,
         rp=old and s.xp ~= old.xp and s.xp - old.xp or nil,
         ranked=old ~= nil and rank > level_of(old.xp),
@@ -290,9 +291,21 @@ on("race:finished",function(id,place,total,_,token) finish("race",id,place,total
 on("sprint:finished",function(id,place,total,_,token) finish("sprint",id,place,total,token) end)
 on("turf:taken",function(id) Online.earn(id,0,"Turf captured","turf_take") end)
 on("turf:held",function(id) Online.earn(id,50,"Turf held") end)
-on("bounty:claimed",function(id,kills)
-    if whole(kills) then Online.earn(id,250+50*kills,"Bounty","bounty") end
-end)
+-- A bounty is worth more the more kills it was set for, to the one who ends it
+-- and to the one who lasts it out.
+local function bounty(id,kills,cash,what,why)
+    if not whole(kills) then return end
+    local b=C.bounty
+    local k=math.min(kills,b.max_kills)
+    change(id,why,function(s)
+        s.cash+=cash+b.kill_cash*k
+        did(s,what,1)
+        give(s,b.kill_xp*k)
+        return true
+    end)
+end
+on("bounty:claimed",function(id,kills) bounty(id,kills,C.bounty.cash,"bounty","Bounty") end)
+on("bounty:survived",function(id,kills) bounty(id,kills,C.bounty.survive_cash,"bounty_survived","Bounty survived") end)
 
 -- This game report can only reduce the sender's balance; no grant or reward.
 local SPEND_MAX_ONCE,SPEND_MAX_MINUTE=5000000,5000000
