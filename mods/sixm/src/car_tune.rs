@@ -253,17 +253,37 @@ pub fn refusal(m: &Mod, view: Option<&View>, tune: Tune) -> Option<&'static str>
     power_refusal(class_now(car, Instant::now()))
 }
 
+/// Each resource's tune, oldest first: for each field the newest one that
+/// sets it wins. One for the whole game, not per thread: a script's call can
+/// come on another thread than the tick that puts the tune on the car (the
+/// console's `eval` does; found in the game check of PR 424).
+#[cfg(not(test))]
+static HELD: std::sync::Mutex<Vec<(String, Tune)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(test))]
+fn with_held<R>(f: impl FnOnce(&mut Vec<(String, Tune)>) -> R) -> R {
+    f(&mut HELD.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+// Tests run side by side on their own threads: each keeps its own.
+#[cfg(test)]
 thread_local! {
-    /// Each resource's tune, oldest first: for each field the newest one
-    /// that sets it wins.
     static HELD: RefCell<Vec<(String, Tune)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn with_held<R>(f: impl FnOnce(&mut Vec<(String, Tune)>) -> R) -> R {
+    HELD.with_borrow_mut(f)
+}
+
+thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     static KIND: RefCell<Kind> = RefCell::new(Kind::default());
 }
 
 /// `owner`'s tune is `tune`; an empty one gives it up.
 pub fn set(owner: &str, tune: Tune) {
-    HELD.with_borrow_mut(|h| {
+    with_held(|h| {
         h.retain(|(o, _)| o != owner);
         if !tune.is_empty() {
             h.push((owner.to_owned(), tune));
@@ -279,7 +299,7 @@ pub fn release(owner: &str) {
 
 /// The tune now: each field from the newest tune that has it.
 pub fn wanted() -> Tune {
-    HELD.with_borrow(|h| Tune {
+    with_held(|h| Tune {
         power: h.iter().rev().find_map(|(_, t)| t.power),
         top: h.iter().rev().find_map(|(_, t)| t.top),
     })
@@ -330,7 +350,7 @@ pub fn tick(m: &Mod, view: Option<&View>, now: Instant) {
 
 /// Everything goes, now (leaving a server, sixm unloading).
 pub fn clear(m: &Mod) {
-    HELD.with_borrow_mut(Vec::clear);
+    with_held(|h| h.clear());
     let calls = STATE.with_borrow_mut(|s| step(s, None, Tune::default(), Instant::now()));
     for call in calls {
         make(m, call);
@@ -340,7 +360,7 @@ pub fn clear(m: &Mod) {
 
 #[cfg(test)]
 pub fn forget() {
-    HELD.with_borrow_mut(Vec::clear);
+    with_held(|h| h.clear());
     STATE.with_borrow_mut(|s| *s = State::default());
     KIND.with_borrow_mut(|k| *k = Kind::default());
     FAKE.set(None);
