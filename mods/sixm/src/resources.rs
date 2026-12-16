@@ -4071,7 +4071,7 @@ mod input_tests {
             rt.running.insert(
                 name.into(),
                 Running {
-                    vm,
+                    vm: vm.into(),
                     hash: "same".into(),
                 },
             );
@@ -4181,7 +4181,7 @@ mod input_tests {
             let vm = seat_vm(name, &rt.shared);
             asked.push(seat_put(&vm, car));
             let hash = "same".into();
-            rt.running.insert(name.into(), Running { vm, hash });
+            rt.running.insert(name.into(), Running { vm: vm.into(), hash });
         }
         // The first is kept; the second is refused while it is.
         let refused = "false/another resource is seating the player";
@@ -4372,7 +4372,7 @@ mod input_tests {
             if name == "fade-other" {
                 vm.load("held", "screen.fade(0.4, 0)").unwrap();
             }
-            rt.running.insert(name.into(), Running { vm, hash: "same".into() });
+            rt.running.insert(name.into(), Running { vm: vm.into(), hash: "same".into() });
         }
         rt.shared.borrow_mut().fades.ask("fade-scene", 1.0, 0.0, 0.0, 0);
         assert_eq!(dark(&rt.shared, 0.0), 1.0);
@@ -4518,7 +4518,7 @@ mod input_tests {
         let spec = Spec::new([1.0, 2.0, 3.0], Shape::Cylinder, Colour::Red, 1.0).unwrap();
         for name in ["marker-stop-shop", "marker-stop-garage"] {
             let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
-            rt.running.insert(name.into(), Running { vm, hash: "same".into() });
+            rt.running.insert(name.into(), Running { vm: vm.into(), hash: "same".into() });
             rt.shared.borrow_mut().markers.set(name, IdRef::Name("door"), spec).unwrap();
         }
         rt.stop(&m, "marker-stop-shop");
