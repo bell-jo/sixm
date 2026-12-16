@@ -20,13 +20,15 @@ pub const LARGE_LOOKS: u32 = 128;
 /// Voice frames sent with the Radio key held ([`crate::proto::encode_voice_radio`]),
 /// and the server's word that a player is on a radio channel (`sixm:voice:radio`).
 pub const RADIO_VOICE: u32 = 512;
+/// A game that can enforce a server's empty-world presentation.
+pub const EMPTY_WORLD: u32 = 1024;
 /// A game that takes the files a server offers ([`crate::streams`]). A server sends its catalogue
 /// only to a connection that offered this bit, and the bit is offered only by a game that has
 /// somewhere to keep them.
-pub const STREAM_FILES: u32 = 1024;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | STREAM_FILES; // MAP stays off
+pub const STREAM_FILES: u32 = 2048;
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 10] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, STREAM_FILES];
+const FEATURES: [u32; 11] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES];
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -110,7 +112,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | STREAM_FILES));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
@@ -141,7 +143,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | STREAM_FILES));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES));
     }
     #[test]
     fn compact_voice_needs_both_sides() {

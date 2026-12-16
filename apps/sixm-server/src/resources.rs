@@ -75,6 +75,7 @@ mod registry;
 mod places;
 mod areas;
 mod projection;
+mod doors;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -463,6 +464,7 @@ struct Running {
 }
 
 struct Host {
+    doors: std::rc::Rc<std::cell::RefCell<doors::Doors>>,
     online: bool,
     db: crate::database::Engine,
     session: std::rc::Rc<std::cell::Cell<Option<(Option<u64>, Instant)>>>,
@@ -754,6 +756,7 @@ impl Host {
         log: Box<dyn Fn(String) + Send>,
     ) -> Host {
         Host {
+            doors: Default::default(),
             online,
             db,
             session: Default::default(),
@@ -843,12 +846,14 @@ impl Host {
             self.do_later();
             self.sample_places();
             self.projection.tick(&self.handle,&self.world);
+            self.doors.borrow_mut().send(&self.handle, None);
         }
     }
 
     fn take(&mut self, i: In) {
         match i {
             In::Joined(p) => {
+                self.doors.borrow_mut().send(&self.handle, Some(p.id));
                 let player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
                 self.fire_all("player_joined", &[player]);
             }
@@ -1250,6 +1255,7 @@ impl Host {
 
     /// The server's functions for a resource's scripts.
     fn api(&self, vm: &Vm, instance: Arc<()>) -> Result<(), String> {
+        doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
@@ -1335,7 +1341,7 @@ impl Host {
         // The same token holds the start zone this resource chose, if it did.
         let holder = instance.clone();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
-            let (mut handoff, mut place) = (false, None);
+            let (mut handoff, mut place, mut version) = (false, None, Some(0));
             if let Value::Table(t) = &options {
                 handoff = matches!(t.raw_get::<Value>("handoff")?, Value::Boolean(true));
                 // `at = {x, y, z}` and `heading` (degrees): a held car there.
@@ -1344,9 +1350,14 @@ impl Host {
                     let heading: Option<f32> = t.raw_get("heading")?;
                     place = Some((pos, heading.unwrap_or(0.)));
                 }
+                // One of the model's presets: its police version, say.
+                if let Some(hex) = t.raw_get::<Option<String>>("version")? {
+                    version = u32::from_str_radix(&hex, 16).ok();
+                }
             }
+            let Some(version) = version else { return Ok(None) };
             Ok(u64::from_str_radix(&model, 16).ok().and_then(|model| {
-                if handoff { h.spawn_held_car_at(&fleet, id, model, place) } else { h.spawn_car(id, model, 5.0) }
+                if handoff { h.spawn_held_car_at(&fleet, id, model, place, version) } else { h.spawn_car(id, model, 5.0) }
             }))
         })?;
         let h = self.handle.clone();
