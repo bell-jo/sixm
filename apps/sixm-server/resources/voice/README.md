@@ -49,7 +49,12 @@ does not open audio on a server that does not advertise this resource.
 This first port implements proximity modes, voice channels and a radio key; it does not
 yet implement pma-voice's calls or its FiveM scripting API. Build 130 uses wideband Opus in the same bounded datagram as the legacy
 fallback. Only clients that advertise the decoder receive the enhancement;
-older players can still use the previous 8 kHz audio.
+older players can still use the previous 8 kHz audio. The server splits each
+frame: a game that agreed to compact voice gets only the Opus part (about 60
+bytes instead of 220), an older wideband game the whole frame, and a game
+without the decoder only the 8 kHz part. Games keep sending the whole frame.
+`compact_voice = false` in server.toml (or `--no-compact-voice`) sends every
+wideband game the whole frame, as servers did before.
 
 ## Channels
 
