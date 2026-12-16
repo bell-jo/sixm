@@ -61,7 +61,7 @@ nothing: use a page or a notice.
 | `CreateVehicle` + `TaskWarpPedIntoVehicle` | `spawn_car(player, model)` on the server: it comes in front of them, and everyone sees it |
 | `SetPedIntoVehicle(PlayerPedId(), vehicle, seat)` | `seat.put(car, seat)` in the game: seats are numbered as in FiveM (`-1` the driver), it waits for the car and tries for 20 s |
 | `DeleteEntity(vehicle)` | `remove_object(car)` on the server |
-| `RemoveWeaponFromPed(PlayerPedId(), weapon)` | `weapon.remove(hash)` in the game, for your own player, on foot |
+| `RemoveWeaponFromPed(PlayerPedId(), weapon)` | `weapon.remove(hash)` in the game, for your own player, on foot; `take_weapon(id, hash)` on the server, for any player, with the bundled weapons resource |
 | `SetPlayerModel` | `skin.set(model)` in the game |
 | `SetPedAmmo`, `AddAmmoToPed` | `ammo.fill(amount)` in the game, for the weapon in the player's hands |
 | `SetPlayerRoutingBucket` | `set_zone(player, n)` on the server |
