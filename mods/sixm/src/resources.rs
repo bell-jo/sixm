@@ -182,6 +182,7 @@ enum MenuAsk {
 
 #[derive(Default)]
 struct Shared {
+    local_server: bool,
     menu: MenuPages,
     /// This tick's typed text, for the resource that wants text.
     typed: String,
@@ -1074,6 +1075,20 @@ fn revive_point(x: Option<f64>, y: Option<f64>, z: Option<f64>) -> Result<Option
     Ok(Some(Vector3::new(x as f32, y as f32, z as f32)))
 }
 
+/// A map part's key: the game keys them by the 64-bit hash of the part's
+/// name (the same MurmurHash3 as game pictures), so a name is hashed and 16
+/// hex digits are taken as the key itself.
+fn map_part(what: &str, name: &str) -> Result<u64, String> {
+    let hex = name.strip_prefix("0x").unwrap_or(name);
+    if hex.len() == 16 && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return u64::from_str_radix(hex, 16).map_err(|e| format!("{what}: {e}"));
+    }
+    if name.is_empty() || name.len() > 128 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return Err(format!("{what}: not a map part name or 16 hex digits"));
+    }
+    Ok(crate::game_picture::key_for(name))
+}
+
 /// `health.set(n)`, `health.revive(x?, y?, z?)` and `health.hold(on)`: the
 /// player's own health, from a script. `set` caps `n` at the ped's maximum
 /// and returns the health it reads back (0 kills); `revive` brings the
@@ -1456,6 +1471,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     let errors = vm.fire("resource_stopping", &[]);
     crate::anim::release(name);
     crate::car_lights::release(name);
+    crate::car_keys::release(name);
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
@@ -1483,6 +1499,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     shared.borrow_mut().release_failed_start(name);
     crate::anim::release(name);
     crate::car_lights::release(name);
+    crate::car_keys::release(name);
     crate::game_phone::release(name);
     crate::game_home::release(name);
     crate::game_text::release(name);
@@ -1744,9 +1761,58 @@ fn say(m: &Mod, text: &str, tone: Tone) {
     console::line_from(m, "resources", text, tone);
 }
 
+struct StaminaDrain(f32);
+
+#[test]
+fn stamina_override_is_local_to_the_vm_and_releasable() {
+    let vm = Vm::new("stamina", sixm_script::Limits::CLIENT, |_| {}).unwrap();
+    register_stamina(&vm).unwrap();
+    let lua = vm.lua();
+    vm.load("set", "SetStaminaDrainMultiplier(0.5)").unwrap();
+    assert!(vm.load("invalid", "SetStaminaDrainMultiplier(-1)").is_err());
+    assert_eq!(lua.app_data_ref::<StaminaDrain>().unwrap().0, 0.5);
+    vm.load("clear", "SetStaminaDrainMultiplier(nil)").unwrap();
+    assert!(lua.app_data_ref::<StaminaDrain>().is_none());
+}
+
+// Only live VMs participate. Stopping a script releases its override.
+pub(crate) fn stamina_drain() -> f32 {
+    with_rt(|rt| {
+        rt.running
+            .values()
+            .find_map(|running| {
+                running
+                    .vm
+                    .lua()
+                    .app_data_ref::<StaminaDrain>()
+                    .map(|rate| rate.0)
+            })
+            .unwrap_or(0.0)
+    })
+}
+
+fn register_stamina(vm: &Vm) -> Result<(), String> {
+    vm.function("", "SetStaminaDrainMultiplier", |lua, rate: Option<f32>| {
+        match rate {
+            Some(value) if value.is_finite() && value >= 0.0 => {
+                lua.set_app_data(StaminaDrain(value));
+            }
+            None => {
+                lua.remove_app_data::<StaminaDrain>();
+            }
+            _ => {
+                return Err(mlua::Error::runtime(
+                    "expected a finite non-negative stamina multiplier or nil",
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Once a tick, after the network's: takes the queued events, the keys and
 /// the typed text, runs the scripts, sends what they asked to.
-pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
+pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: bool) {
     // Clothes a script put on go on, or back, with or without a connection.
     crate::outfit::script_tick(m, client.is_some());
     with_rt(|rt| {
@@ -1763,6 +1829,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             }
             crate::script_map::refresh(client.and(view.as_ref()).filter(|v| v.id.is_some()));
             s.view = view;
+            s.local_server = local_server;
         }
         if rt.intent.is_some() {
             rt.check_intent(client.is_some_and(Client::joined).then(|| live_ped(m)).flatten());
@@ -2872,6 +2939,19 @@ impl Runtime {
 
     /// The game's functions for a resource's scripts.
     fn api(&self, m: &Mod, vm: &Vm, b: &Bundle) -> Result<(), String> {
+        register_stamina(vm)?;
+        if b.name == "sixm-ipl" {
+            let shared = self.shared.clone();
+            let connection = shared.clone();
+            let game = m.clone();
+            crate::ipl_test::bind(
+                vm,
+                m,
+                move || shared.borrow().view.as_ref().is_some_and(crate::net::empty_world)
+                    && crate::story::free(&game),
+                move || connection.borrow().local_server,
+            )?;
+        }
         let name = b.name.clone();
         // A named VM can only replace its own page. Only the stock F3 VM
         // sees the directory and queues a fixed, owner-local event.
@@ -3533,6 +3613,7 @@ impl Runtime {
                 None => (false, Some("not carried")),
             })
         })?;
+        map_api(vm, &m)?;
         anim_api(vm)?;
         car_api(vm, m)?;
         phone_api(vm)?;
@@ -3551,14 +3632,20 @@ impl Runtime {
         })?;
         // Going to a place (`crate::tp`, in stages when it is far).
         let from = b.name.clone();
-        vm.function("teleport", "to", move |_, (x, y, z, ground): (f32, f32, f32, Option<bool>)| {
+        type To = (f32, f32, f32, Option<bool>, Option<Table>);
+        vm.function("teleport", "to", move |_, (x, y, z, ground, opts): To| {
             if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 return Err(mlua::Error::runtime("not a place"));
             }
+            // No sky camera, and no longer than finding the ground takes.
+            let direct = match opts {
+                Some(o) => o.get::<Option<bool>>("direct")?.unwrap_or(false),
+                None => false,
+            };
             if ground == Some(true) {
-                crate::tp::ask_ground(x, y, &from);
+                crate::tp::ask_ground(x, y, direct, &from);
             } else {
-                crate::tp::ask_at(x, y, z, &from);
+                crate::tp::ask_at(x, y, z, direct, &from);
             }
             Ok(())
         })?;
@@ -3614,7 +3701,9 @@ const STREET_REACH: f64 = 100.0;
 /// and `car.handling()` for the car you are in. A call that cannot be done
 /// answers false and why.
 /// No request is kept, so nothing is given back when the resource stops or
-/// fails to start.
+/// fails to start. `car.unlock_keys()` and `car.lock_keys()` too, by the same
+/// rules (see `car_keys`): they keep only the clears after an unlock, which
+/// go when the resource stops.
 fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
     let act = |action: &'static str| {
         let (shared, m) = (shared.clone(), m.clone());
@@ -3630,6 +3719,29 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
     };
     vm.function("car", "repair", act("fix"))?;
     vm.function("car", "flip", act("flip"))?;
+    // The game's key lock on the car we drive, by `car.repair`'s rules for
+    // whose car it is. Nothing is held but the two clears after an unlock,
+    // which go when the resource stops.
+    {
+        let (shared, m, owner) = (shared.clone(), m.clone(), vm.name().to_owned());
+        vm.function("car", "unlock_keys", move |_, ()| {
+            let sh = shared.borrow();
+            Ok(match crate::car_keys::unlock_keys(&m, sh.view.as_ref(), &owner) {
+                Ok(()) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
+    }
+    {
+        let (shared, m) = (shared.clone(), m.clone());
+        vm.function("car", "lock_keys", move |_, ()| {
+            let sh = shared.borrow();
+            Ok(match crate::car_keys::lock_keys(&m, sh.view.as_ref()) {
+                Ok(()) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
+    }
     let mm = m.clone();
     vm.function("car", "clear_street", move |_, (radius, at): (f64, Option<Table>)| {
         if !(1.0..=STREET_REACH).contains(&radius) {
@@ -3958,6 +4070,32 @@ fn a_script_gets_false_and_why_when_car_fit_could_send_nothing() {
     "#).exec().unwrap();
 }
 
+/// `map.load(name)`, `map.unload(name)` and `map.loaded(name)`: map parts
+/// the game ships but keeps hidden until a mission asks for them. The game
+/// looks them up by a 64-bit key (REQUEST_IPL_HASH and IS_IPL_ACTIVE_HASH
+/// take a qword), not by a 32-bit name hash. A part stays as it is after the
+/// resource stops: unload it yourself.
+fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
+    use larp_mod_api::{Args, natives as n};
+    let key = |what: &'static str, s: String| map_part(what, &s).map_err(mlua::Error::runtime);
+    let mm = m.clone();
+    vm.function("map", "load", move |_, part: String| {
+        let k = key("map.load", part)?;
+        Ok(mm.call(n::REQUEST_IPL_HASH, &Args::new().u64(k)).is_some())
+    })?;
+    let mm = m.clone();
+    vm.function("map", "unload", move |_, part: String| {
+        let k = key("map.unload", part)?;
+        Ok(mm.call(n::REMOVE_IPL_HASH, &Args::new().u64(k)).is_some())
+    })?;
+    let mm = m.clone();
+    vm.function("map", "loaded", move |_, part: String| {
+        let k = key("map.loaded", part)?;
+        Ok(mm.call(n::IS_IPL_ACTIVE_HASH, &Args::new().u64(k)).is_some_and(|r| r.bool()))
+    })?;
+    Ok(())
+}
+
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
 /// `anim.stop([blend])` and `anim.playing()`: a clip on our own ped only, by
 /// its names. The others see it through the pose; which clips a server
@@ -4045,6 +4183,8 @@ fn anim_how(t: &Table) -> mlua::Result<crate::anim::How> {
 /// false when we do not drive a car or a race has it. A resource's hold goes
 /// when it stops, and when we leave the driver's seat. `car.lights()` reads
 /// the car's lights, or nil. Both are cheap to call every frame.
+/// `car.key_locked()` reads the game's key lock on the car we are in (see
+/// `car_keys`); `car_functions` has the calls that change it.
 fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
     let (mm, owner) = (m.clone(), vm.name().to_owned());
     vm.function("car", "lights", move |lua, opts: Option<Table>| {
@@ -4079,7 +4219,10 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
             _ => return Err(mlua::Error::runtime("car.engine: true, false, or nil to release")),
         };
         Ok(crate::car_lights::ask_engine(&mm, &owner, on))
-    })
+    })?;
+    // The game's key lock on the car we are in, read from any seat.
+    let mm = m.clone();
+    vm.function("car", "key_locked", move |_, ()| Ok(crate::car_keys::locked(&mm)))
 }
 
 fn indicator_name(mode: crate::vehicle_lights::IndicatorMode) -> &'static str {
@@ -4362,6 +4505,8 @@ mod door_tests;
 
 #[cfg(test)]
 mod tune_tests;
+#[cfg(test)]
+mod key_tests;
 
 #[cfg(test)]
 mod input_tests {
@@ -4448,7 +4593,7 @@ mod input_tests {
     }
 
     use super::{
-        Change, HEALTH_LIMIT, Json, Limits, REVIVE_RANGE, Rc, RefCell, Shared, Vm, from_page,
+        Change, HEALTH_LIMIT, Json, Limits, REVIVE_RANGE, map_part, Rc, RefCell, Shared, Vm, from_page,
         health_amount, input_claims, label_calls, map_marks, placed_peds, revive_point, run_started, weapon_hex,
     };
     use larp_mod_api::{Panel, Surface, Tone, Vector3};
@@ -4609,6 +4754,16 @@ mod input_tests {
                 let point = revive_point(Some(at.0), Some(at.1), Some(at.2));
                 assert!(point.is_err(), "{at:?}");
             }
+        }
+    }
+
+    #[test]
+    fn map_parts_are_named_or_keyed() {
+        assert_eq!(map_part("map.load", "d2ac78ddcc22801d"), Ok(0xd2ac_78dd_cc22_801d));
+        assert_eq!(map_part("map.load", "0xD2AC78DDCC22801D"), Ok(0xd2ac_78dd_cc22_801d));
+        assert_eq!(map_part("map.load", "int_ufo_1"), Ok(crate::game_picture::key_for("int_ufo_1")));
+        for bad in ["", "two words", "x".repeat(129).as_str()] {
+            assert!(map_part("map.unload", bad).is_err(), "{bad:?}");
         }
     }
 

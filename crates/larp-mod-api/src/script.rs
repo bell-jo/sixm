@@ -7370,6 +7370,24 @@ pub mod vehicle {
     pub fn set_vehicle_cheat_power_increase(m: &Mod, vehicle: Guid, value: f32) -> Option<()> {
         m.call(crate::natives::vehicle::SET_VEHICLE_CHEAT_POWER_INCREASE, &Args::new().guid(vehicle).float(value)).map(|_| ())
     }
+    /// `bool _VEHICLE_IS_KEY_LOCKED(Vehicle vehicle)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn vehicle_is_key_locked(m: &Mod, vehicle: Guid) -> Option<bool> {
+        m.call(crate::natives::vehicle::_VEHICLE_IS_KEY_LOCKED, &Args::new().guid(vehicle)).map(|r| r.bool())
+    }
+    /// `void _SET_VEHICLE_NEEDS_KEYS(Vehicle vehicle, bool toggle)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_vehicle_needs_keys(m: &Mod, vehicle: Guid, toggle: bool) -> Option<()> {
+        m.call(crate::natives::vehicle::_SET_VEHICLE_NEEDS_KEYS, &Args::new().guid(vehicle).bool(toggle)).map(|_| ())
+    }
+    /// `void _SET_VEHICLE_NEVER_UNLOCKS(Vehicle vehicle, bool toggle)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_vehicle_never_unlocks(m: &Mod, vehicle: Guid, toggle: bool) -> Option<()> {
+        m.call(crate::natives::vehicle::_SET_VEHICLE_NEVER_UNLOCKS, &Args::new().guid(vehicle).bool(toggle)).map(|_| ())
+    }
 }
 
 /// The `VOLUME` namespace.
