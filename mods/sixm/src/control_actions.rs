@@ -11,16 +11,16 @@
 /// `(script name, the game's `INPUT_` name, proven in the game)`.
 const ACTIONS: &[(&str, &str, bool)] = &[
     ("attack", "INPUT_ATTACK", false),
-    ("aim", "INPUT_AIM", false),
+    ("aim", "INPUT_AIM", true),
     ("punch", "INPUT_MELEE_ATTACK", false),
     ("grapple", "INPUT_MELEE_GRAPPLE", false),
     ("wheel", "INPUT_OPEN_WHEEL_MENU", false),
-    ("jump", "INPUT_JUMP", false),
+    ("jump", "INPUT_JUMP", true),
     ("enter", "INPUT_ENTER", false),
 ];
 
 /// The control group the game's player input reads: the first argument of
-/// `DISABLE_CONTROL_ACTION`. Not yet seen in the game either.
+/// `DISABLE_CONTROL_ACTION`. Seen working in the game with aim and jump.
 pub(crate) const PLAYER: i32 = 0;
 
 /// The action a script name stands for; the name is not case sensitive.
