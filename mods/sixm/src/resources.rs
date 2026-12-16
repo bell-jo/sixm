@@ -1311,10 +1311,11 @@ fn ped_set(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
     const USAGE: &str =
         "ped.set: {frozen = true|false, invincible = true|false, move = 0.5 to 1.15}, or nil";
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    const PACE_UNSEEN: &str = "move: no effect on your own character seen in the game yet";
     vm.function("ped", "set", move |_, opts: Option<Table>| {
         let Some(t) = opts else {
             shared.borrow_mut().ped_asks.forget(&owner);
-            return Ok(true);
+            return Ok((true, None));
         };
         let bad = || mlua::Error::runtime(USAGE);
         let mut change = crate::ped_flags::Change::default();
@@ -1336,7 +1337,10 @@ fn ped_set(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
             }
         }
         shared.borrow_mut().ped_asks.set(&owner, change);
-        Ok(true)
+        // The game check of PR 432 measured no change in the player's own
+        // speed from the pace (walk or jog, 0.6 to 1.15): it is kept and set,
+        // and the script is told, until a way the game takes is found.
+        Ok((true, change.pace.filter(|p| *p != 1.0).map(|_| PACE_UNSEEN)))
     })
 }
 
@@ -4478,6 +4482,24 @@ mod input_tests {
         ok(&cuffs, "ped.set(nil)");
         assert_eq!(asked(), want(false, true, None));
     }
+
+    #[test]
+    fn ped_set_says_the_pace_has_no_effect_yet_and_nothing_else() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = ped_set_script("cuffs", &shared);
+        let said = |code: &str| vm.eval(&format!("local ok, why = {code} return tostring(ok) .. ' ' .. tostring(why)")).unwrap();
+        assert_eq!(said("ped.set({move = 0.6})"), format!("true {PACE_UNSEEN_TEST}"));
+        assert_eq!(said("ped.set({frozen = true, move = 1.15})"), format!("true {PACE_UNSEEN_TEST}"));
+        // The game's own pace, and the asks that were seen working, say nothing more.
+        assert_eq!(said("ped.set({move = 1})"), "true nil");
+        assert_eq!(said("ped.set({frozen = true, invincible = true})"), "true nil");
+        assert_eq!(said("ped.set(nil)"), "true nil");
+        // The pace is still kept.
+        vm.eval("ped.set({move = 0.8})").unwrap();
+        assert_eq!(shared.borrow().ped_asks.want().pace, Some(0.8));
+    }
+
+    const PACE_UNSEEN_TEST: &str = "move: no effect on your own character seen in the game yet";
 
     #[test]
     fn ped_set_raises_on_what_it_does_not_take_and_keeps_nothing() {
