@@ -21,8 +21,8 @@
 //! `--minute-ms` real ms a game minute; 0 stops it), `--weather <name|hex>`
 //! (a weather type, hashed as the game hashes names) and `--no-ambient` (no
 //! game people or traffic). Lines typed into a running server change it:
-//! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`, `players`,
-//! `objects`, `remove <object id>`, `world`.
+//! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`,
+//! `nameplates on|off`, `players`, `objects`, `remove <object id>`, `world`.
 //!
 //! Resources make the server's game (chat and the rest): folders in
 //! `--resources` (default `resources/`), started with the server; their
@@ -129,6 +129,9 @@ struct Args {
     /// Start a Free Roam world for custom resources.
     #[arg(long, global = true)]
     empty_world: bool,
+    /// Hide other players' names, health and armour over their heads, in every game that can (older games still show them).
+    #[arg(long)]
+    no_nameplates: bool,
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
@@ -533,7 +536,9 @@ fn main() {
         },
         None => {
             let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, empty_world: args.empty_world,
-                traffic: Some(args.traffic), people: Some(args.people), ..World::default() };
+                traffic: Some(args.traffic), people: Some(args.people),
+                // Unset sends nothing: only a server that hides names says so.
+                nameplates: args.no_nameplates.then_some(false), ..World::default() };
             if let Err(e) = set_time(&mut world, &args.time) {
                 return stop(format!("--time: {e}"));
             }
@@ -752,9 +757,10 @@ fn show(w: &World) -> String {
     let weather = if w.weather == 0 { "each game's own".to_owned() } else { format!("{:08x}", w.weather) };
     let clock = if w.ms_per_minute == 0 { "stopped".to_owned() } else { format!("{} ms a minute", w.ms_per_minute) };
     let mode = if w.empty_world { ", empty world" } else { "" };
-    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}{mode}",
+    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}{mode}",
         w.hour, w.minute, if w.ambient { "on" } else { "off" },
-        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()))
+        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()),
+        if w.nameplates == Some(false) { "off" } else { "on" })
 }
 
 /// The admins, and the file they are kept in.
@@ -891,6 +897,10 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             "on" | "off" => show(&server.set_world(|w| w.ambient = rest == "on")),
             _ => "ambient on|off".into(),
         },
+        "nameplates" => match rest {
+            "on" | "off" => show(&server.set_world(|w| w.nameplates = Some(rest == "on"))),
+            _ => "nameplates on|off".into(),
+        },
         "players" if rest == "--json" => {
             let players: Vec<_> = server.players().iter().map(|p| {
                 serde_json::json!({"id": p.id, "name": p.name, "key": p.short_key()})
@@ -915,7 +925,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
