@@ -209,6 +209,9 @@ pub(crate) fn place(dir: &Path, staged: &Staged) -> std::io::Result<File> {
         .next()
         .unwrap_or(&staged.path)
         .to_owned();
+    // The server checked the file, but a server can be modified: the game parses
+    // what it is given, so its header is checked again here, on the bytes it will read.
+    larp_net::streams::check_file(&staged.path, &staged.file)?;
     let folder = dir.join(&staged.hash);
     let link = folder.join(&name);
     // The path goes to the game as bytes: no longer than the game takes.
@@ -909,7 +912,13 @@ mod tests {
         let cache = dir.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         let hash = "9".repeat(64);
-        std::fs::write(cache.join(&hash), b"texture").unwrap();
+        // A texture dictionary header whose sections add up to the file.
+        let mut texture = b"RSC8".to_vec();
+        for word in [0x1F03u32, 0x1_0000, 0x1_0003] {
+            texture.extend(word.to_le_bytes());
+        }
+        texture.resize(16 + 0x2_0000, 0);
+        std::fs::write(cache.join(&hash), &texture).unwrap();
         let staged = Staged {
             resource: "paint".into(),
             path: "liveries/Police.ztd".into(),
@@ -919,12 +928,19 @@ mod tests {
         let file = place(&dir.join("mount"), &staged).unwrap();
         assert_eq!(file.name, "Police.ztd");
         assert_eq!(file.path, dir.join("mount").join(&hash).join("Police.ztd"));
-        assert_eq!(std::fs::read(&file.path).unwrap(), b"texture");
+        assert_eq!(std::fs::read(&file.path).unwrap(), texture);
         // Again: the same, with nothing made twice.
         assert_eq!(place(&dir.join("mount"), &staged).unwrap().path, file.path);
         // A path the game cannot take is refused before it reaches it.
         let long = dir.join("x".repeat(260));
         assert!(place(&long, &staged).is_err());
+        // Bytes that are not what the name says are never handed to the game,
+        // whatever the server said of them.
+        let bad = "8".repeat(64);
+        std::fs::write(cache.join(&bad), b"not a texture").unwrap();
+        let wrong = Staged { hash: bad.clone(), file: cache.join(&bad), ..staged };
+        assert!(place(&dir.join("mount"), &wrong).is_err());
+        assert!(!dir.join("mount").join(&bad).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

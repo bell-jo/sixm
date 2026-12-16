@@ -95,8 +95,9 @@ pub fn check_header(kind: Kind, head: &[u8], len: u64) -> Result<(), &'static st
     Ok(())
 }
 
-/// Checks a file on disk by its header.
-pub(crate) fn check_file(path: &str, file: &Path) -> io::Result<()> {
+/// Checks a file on disk by its header. The server checks what it sends, and the game
+/// checks again what it receives before the game is given it: a server can be modified.
+pub fn check_file(path: &str, file: &Path) -> io::Result<()> {
     let kind = kind(path).ok_or_else(|| io::Error::other("not a file type that may be sent"))?;
     let mut f = fs::File::open(file)?;
     let len = f.metadata()?.len();

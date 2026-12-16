@@ -1,10 +1,11 @@
 # Resource downloads
 
-A resource can send players texture files that replace the game's own while
-they are on your server: a livery, a sign, a uniform print. The player's game
-downloads them when it joins, checks them, and uses them in place of the game's
-texture of the same name. When the player leaves, the game's own come back
-where they can (see "What stays until a restart").
+A resource can send players texture files that replace the game's own: a
+livery, a sign, a uniform print. The player's game downloads them when it joins
+(after the player agrees), checks each file's header itself, and uses them in
+place of the game's texture of the same name. **They stay in use until the
+player restarts the game**, also after leaving your server and in story mode
+(see "What stays until a restart").
 
 In a native resource set `stream = true` in resource.toml. Place the files
 under stream/ next to the manifest; FiveM resources opt in automatically.
