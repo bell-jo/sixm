@@ -1527,6 +1527,18 @@ pub mod law {
     pub const _SET_CUSTOM_LAW_DISPATCH_RESPONSE: u64 = 0x668d3d67ff63065d;
     /// `void _SET_PED_LAW_BEHAVIOUR(Entity p0, int p1)`
     pub const _SET_PED_LAW_BEHAVIOUR: u64 = 0x0e8bd0b87e6522a1;
+    /// `void SET_POLICE_IGNORE_PLAYER(Ped ped, bool ignore)`
+    ///
+    /// Tested during Free Roam respawn together with clearing wanted stars. Police stopped targeting the
+    /// revived player. Layout from the LAW catalog and Kerosene
+    /// (https://kerosene.gg/research/player/wanted-level/).
+    pub const SET_POLICE_IGNORE_PLAYER: u64 = 0x3cdc5451252f7504;
+    /// `void _RAISE_PLAYER_WANTED_LEVEL(Ped ped, int level)`
+    ///
+    /// Tested in Free Roam with two players. The second player inherited the higher wanted level when they
+    /// entered the same car. Layout from the LAW catalog and Kerosene
+    /// (https://kerosene.gg/research/player/wanted-level/).
+    pub const _RAISE_PLAYER_WANTED_LEVEL: u64 = 0x88c97e5e37d82c5f;
 }
 
 /// The `LOCALIZATION` namespace.
@@ -4209,23 +4221,22 @@ pub mod vehicle {
     pub const _REMOVE_MOD_ITEM_FROM_VEHICLE: u64 = 0xbaf45734dd937c4e;
     /// `bool IS_VEHICLE_SIREN_ON(Vehicle vehicle)`
     ///
-    /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's siren is on.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are
+    /// on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran).
     pub const IS_VEHICLE_SIREN_ON: u64 = 0x2bd8340a7e0612f6;
     /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
     ///
-    /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off. Tested
+    /// in the game on the driver's own car: with true and no siren state set it changed nothing seen or
+    /// heard, and with a state set it added nothing to it.
     pub const SET_VEHICLE_SIREN: u64 = 0xbf8db1700ae93dc1;
     /// `void _SET_EMERGENCY_VEHICLE_SIREN_STATE(Vehicle vehicle, int state, int p2, int p3)`
     ///
-    /// title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light and siren pattern,
-    /// state 0 (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the
-    /// state was set can reset it.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light pattern, state 0
+    /// (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the state was
+    /// set can reset it. Tested in the game: states 1 to 5 each switch the emergency lights on, also with
+    /// nobody in the car, and make no sound; the siren sound comes only from the game's own siren button.
+    /// State 0 turns the lights off and leaves a sound the button started.
     pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: u64 = 0x23e82748bcee97b8;
 }
 
@@ -5449,6 +5460,7 @@ pub use player::SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER;
 pub use player::SET_PLAYER_MODEL;
 pub use player::SET_PLAYER_SIMULATE_AIMING;
 pub use player::SET_PLAYER_TARGETING_MODE;
+pub use law::SET_POLICE_IGNORE_PLAYER;
 pub use audio::SET_POSITION_FOR_NULL_CONV_PED;
 pub use ped::SET_RAGDOLL_BLOCKING_FLAGS;
 pub use misc::SET_RAIN;
@@ -6114,6 +6126,7 @@ pub use ped::_PED_WAS_KILLED_BY_HEADSHOT;
 pub use entity::_PIN_MAP_ENTITY;
 pub use audio::_PLAY_SOUND_FROM_SCRIPTED_PED_AMBIENT_SPEECH;
 pub use misc::_QUEUE_SAVEGAME_OPERATION;
+pub use law::_RAISE_PLAYER_WANTED_LEVEL;
 pub use camera::_REACTIVATE_PED_HEADSHOT_EXECUTE_SLOWCAM;
 pub use weapon::_REFILL_AMMO_IN_CURRENT_PED_WEAPON;
 pub use ped::_REGISTER_HATED_TARGETS_IN_AREA;
@@ -6958,6 +6971,8 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("LAW", "_REPORT_CRIME", 0xf787567009fc7988),
     ("LAW", "_SET_CUSTOM_LAW_DISPATCH_RESPONSE", 0x668d3d67ff63065d),
     ("LAW", "_SET_PED_LAW_BEHAVIOUR", 0x0e8bd0b87e6522a1),
+    ("LAW", "SET_POLICE_IGNORE_PLAYER", 0x3cdc5451252f7504),
+    ("LAW", "_RAISE_PLAYER_WANTED_LEVEL", 0x88c97e5e37d82c5f),
     ("LOCALIZATION", "GET_CURRENT_LANGUAGE", 0x397ca033246e825a),
     ("MAP", "BLIP_ADD_FOR_COORDS", 0x09692ffdaab262ac),
     ("MAP", "BLIP_ADD_FOR_ENTITY", 0x2591839edc08b3d0),

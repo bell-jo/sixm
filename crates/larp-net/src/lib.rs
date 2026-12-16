@@ -19,6 +19,8 @@ mod compact_pose;
 mod compact_state;
 mod feed;
 pub mod fluxer;
+pub mod group_slots;
+pub mod host_release;
 pub mod identity;
 mod keyfile;
 mod line;
@@ -30,6 +32,7 @@ mod outbox;
 pub mod portmap;
 pub mod socket;
 pub mod proto;
+pub mod same_build;
 pub mod world;
 pub mod server;
 pub mod update;
@@ -166,6 +169,43 @@ mod tests {
         // Cached chat needs no fetch. It still gets the notice.
         let cached = join(&warn, None);
         assert!(event(&cached, |e| matches!(e, Event::Notice(t) if t.starts_with("Your SixM"))).is_some());
+    }
+
+    /// A server set to its own build lets in that one only, says which in
+    /// the refusal (for the game to change to it) and in the welcome (for
+    /// the game to stay on it). One not set so says nothing of the kind.
+    #[test]
+    fn a_server_for_its_own_build_lets_in_no_other() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let start = |same| {
+            let opts = server::ServerOptions {
+                bind: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                builds: server::BuildPolicy { same, ..Default::default() },
+                ..Default::default()
+            };
+            rt.block_on(server::start(opts, |_| {})).unwrap()
+        };
+        let join = |s: &server::Server, build| Client::connect_build(&s.addr.to_string(), "test", Identity::generate().unwrap(), None, build).unwrap();
+        let strict = start(true);
+        let own = join(&strict, Some(BUILD));
+        assert_eq!(wait_for(&own, |v| v.id.is_some()).same_build, Some(BUILD));
+        // Newer, older and unnamed builds alike: each is told the server's.
+        for build in [Some(BUILD + 1), Some(BUILD - 1), None] {
+            let other = join(&strict, build);
+            let reason = event(&other, |e| matches!(e, Event::Refused(_))).map(|e| match e {
+                Event::Refused(reason) => reason,
+                _ => unreachable!(),
+            });
+            let reason = reason.unwrap_or_else(|| panic!("build {build:?} was not refused"));
+            assert_eq!(same_build::wanted(&reason), Some(BUILD), "{reason}");
+            assert_eq!(reason, same_build::refusal(BUILD, build));
+        }
+        assert_eq!(strict.players().len(), 1, "only the game on the server's build is in");
+        let open = start(false);
+        for build in [Some(BUILD + 1), Some(BUILD), Some(BUILD - 1), None] {
+            let any = join(&open, build);
+            assert_eq!(wait_for(&any, |v| v.id.is_some()).same_build, None);
+        }
     }
 
     /// Two clients join one server, see each other, ping each other and
@@ -312,6 +352,158 @@ mod tests {
         assert!(admin_after_joining(true, "42"), "the listed account, signed in where Fluxer is required");
         assert!(!admin_after_joining(true, "43"), "another account");
         assert!(!admin_after_joining(false, "42"), "an open server never checks the account, so it can't count");
+        fluxer::offer(None);
+    }
+
+    #[test]
+    fn a_ban_holds_the_fluxer_account_as_well_as_the_key() {
+        let _offer = fluxer::TEST_OFFER.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let issuer = Identity::generate().unwrap();
+        let admins = std::collections::HashSet::new();
+        let ban = |server: &server::Server, id: u32, selected: Option<&str>| {
+            server.handle().moderate(
+                0,
+                (None, Instant::now()),
+                &admins,
+                "ban",
+                id,
+                "cheating",
+                selected,
+            )
+        };
+        // Joins as `player`, with a pass for account `id` if any: the client,
+        // kept so the player stays, and the id it got or why it was refused.
+        let join = |server: &server::Server,
+                    player: Identity,
+                    id: Option<&str>|
+         -> (Client, Result<u32, String>) {
+            let account = id.map(|id| fluxer::Account {
+                id: id.into(),
+                username: "sam".into(),
+                global_name: None,
+                avatar: None,
+            });
+            fluxer::offer(
+                account
+                    .map(|a| fluxer::Pass::issue(&issuer, a, &player.public_hex(), fluxer::now())),
+            );
+            let c = Client::connect_listed(
+                &server.addr.to_string(),
+                "Sam",
+                player,
+                Some(&server.fingerprint),
+                None,
+                true,
+            )
+            .unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(reason) = c.events().into_iter().find_map(|e| {
+                    if let Event::Refused(r) = e {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                }) {
+                    return (c, Err(reason));
+                }
+                if let Some(id) = c.view().id {
+                    return (c, Ok(id));
+                }
+                assert!(Instant::now() < until, "neither in nor refused");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let banned = |(_, r): (Client, Result<u32, String>)| matches!(&r, Err(reason) if reason.contains("Banned: cheating"));
+        let required = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            fluxer: Some(server::FluxerOptions {
+                trust: vec![issuer.public_hex()],
+                required: true,
+            }),
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(required, |_| {})).unwrap();
+        // Banned while signed in as account 42: a new key with 42 is refused.
+        let (_sam, id) = join(&server, Identity::generate().unwrap(), Some("42"));
+        let id = id.unwrap();
+        assert!(ban(&server, id, None).starts_with(&format!("Banned #{id}")));
+        assert!(
+            banned(join(&server, Identity::generate().unwrap(), Some("42"))),
+            "a new key, same account"
+        );
+        assert!(
+            join(&server, Identity::generate().unwrap(), Some("43"))
+                .1
+                .is_ok(),
+            "another account"
+        );
+        // The server window bans an account that isn't online.
+        assert!(ban(&server, 0, Some("fluxer:44")).starts_with("Banned fluxer:44"));
+        assert!(ban(&server, 0, Some("fluxer:x")).starts_with("Use ban fluxer:"));
+        assert!(banned(join(
+            &server,
+            Identity::generate().unwrap(),
+            Some("44")
+        )));
+        let lines =
+            server
+                .handle()
+                .moderate(0, (None, Instant::now()), &admins, "bans", 0, "", None);
+        assert!(
+            lines.contains("(fluxer:42)") && lines.contains("Ban 2: fluxer:44"),
+            "{lines}"
+        );
+        // One account on two keys at once: banning the first holds the
+        // account, and banning the second still puts them out.
+        let gone = |c: &Client| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if c.events()
+                    .into_iter()
+                    .any(|e| matches!(&e, Event::Disconnected(r) if r.contains("banned")))
+                {
+                    return true;
+                }
+                if Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let (first, a) = join(&server, Identity::generate().unwrap(), Some("45"));
+        let (second, b) = join(&server, Identity::generate().unwrap(), Some("45"));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(ban(&server, a, None).starts_with(&format!("Banned #{a} (ban 3)")));
+        assert!(gone(&first), "the first session");
+        assert_eq!(
+            ban(&server, b, None),
+            format!("#{b} is already banned (ban 3); disconnected.")
+        );
+        assert!(gone(&second), "the second session");
+        assert_eq!(
+            ban(&server, 0, Some("fluxer:45")),
+            "fluxer:45 is already banned (ban 3)."
+        );
+        // A player without Fluxer is still banned by their key.
+        let open = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(open, |_| {})).unwrap();
+        let player = Identity::generate().unwrap();
+        let again = || Identity::from_pkcs8(player.pkcs8()).unwrap();
+        let (_riley, id) = join(&server, again(), None);
+        let id = id.unwrap();
+        assert!(ban(&server, id, None).starts_with(&format!("Banned #{id}")));
+        assert!(banned(join(&server, again(), None)), "the same key");
+        // Where Fluxer isn't required, an account is never checked, so it can't be banned.
+        assert!(
+            join(&server, Identity::generate().unwrap(), Some("42"))
+                .1
+                .is_ok()
+        );
         fluxer::offer(None);
     }
 
@@ -465,6 +657,31 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(near.take_voice().is_empty(), "stop silences connected clients");
         drop(server);
+    }
+
+    /// The weapon a player holds is the one their last state said: none
+    /// before the first state, none for 0 (none known), gone with the player.
+    #[test]
+    fn the_weapon_in_hand_follows_the_last_state() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let c = Client::connect(&addr, "armed", Identity::generate().unwrap()).unwrap();
+        let id = id_of(&c);
+        assert_eq!(handle.weapon(id), None, "nothing said yet");
+        assert_eq!(handle.weapon(id + 1000), None, "no such player");
+        let pistol = 0x362c_337e;
+        c.send_state(PlayerState { seq: 1, weapon: pistol, ..PlayerState::default() });
+        until(|| handle.weapon(id) == Some(pistol));
+        // The 64 bits a state can carry are kept whole; it is only their game's word.
+        c.send_state(PlayerState { seq: 2, weapon: u64::MAX, ..PlayerState::default() });
+        until(|| handle.weapon(id) == Some(u64::MAX));
+        c.send_state(PlayerState { seq: 3, weapon: 0, ..PlayerState::default() });
+        until(|| handle.weapon(id) == None);
+        c.send_state(PlayerState { seq: 4, weapon: pistol, ..PlayerState::default() });
+        until(|| handle.weapon(id) == Some(pistol));
+        c.close();
+        until(|| handle.player(id).is_none());
+        assert_eq!(handle.weapon(id), None, "gone with the player");
     }
 
     /// Voice channels carry a talker to their members in the zone whatever
@@ -948,6 +1165,17 @@ mod tests {
         drop((good, bad, server));
     }
 
+    /// Joined by address alone, a game still knows which server it is on:
+    /// the fingerprint of the certificate it was shown.
+    #[test]
+    fn a_join_names_the_server_it_reached() {
+        let (_rt, server, addr) = serve();
+        let c = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
+        let v = wait_for(&c, |v| v.id.is_some());
+        assert_eq!(v.server.as_deref(), Some(server.fingerprint.as_str()));
+        drop((c, server));
+    }
+
     /// Away for a moment (sixm reloading), then back with the same key: the
     /// same id, and no one saw a leave.
     #[test]
@@ -1218,6 +1446,7 @@ mod tests {
         let car = wait_for(&a, |v| !v.objects.is_empty()).objects.keys().next().copied().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let push = Impact {
+            shove_id: None,
             target: EntityRef::Object(car),
             kind: ImpactKind::Push,
             damage: 0,
@@ -1545,6 +1774,134 @@ mod tests {
     }
 
     #[test]
+    fn a_script_sets_looks_for_a_game_that_brings_its_car_to_them_and_only_that_game() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let a = Client::connect(&addr, "Looks owner", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "Looks observer", Identity::generate().unwrap()).unwrap();
+        let old =
+            Client::connect_without_car_looks(&addr, "Old owner", Identity::generate().unwrap())
+                .unwrap();
+        let (owner, old_id) = (id_of(&a), id_of(&old));
+        wait_for(&b, |v| v.players.len() == 2);
+        // What each game was told it agreed to: the new ones the bit, the old one not.
+        assert_eq!(wait_for(&a, |_| true).mod_bits & world::CAR_LOOKS, world::CAR_LOOKS);
+        assert_eq!(wait_for(&old, |_| true).mod_bits & world::CAR_LOOKS, 0);
+        a.spawn_object(ObjectKind::Vehicle, 0x3d45, [0.0; 3], 0.0);
+        old.spawn_object(ObjectKind::Vehicle, 0x3d46, [0.0; 3], 0.0);
+        let cars = wait_for(&b, |v| v.objects.len() == 2).objects;
+        let (car, old_car) = (
+            cars.values().find(|o| o.owner == owner).unwrap().clone(),
+            cars.values().find(|o| o.owner == old_id).unwrap().clone(),
+        );
+        let set = |kit: u32, item: u32, dirt: Option<u8>| VehicleLooks {
+            kit,
+            parts: vec![
+                (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, item),
+                (0x8cb8_1681, 0x2002),
+            ],
+            dirt_level: dirt,
+            ..VehicleLooks::default()
+        };
+
+        // Another player cannot restyle a car that is not theirs: its looks are the server's to set.
+        b.vehicle_looks(
+            car.id,
+            VehicleLooks {
+                version: 1,
+                model: car.model,
+                kit: 9,
+                preset: 0,
+                parts: vec![(1, 2)],
+                ..VehicleLooks::default()
+            },
+        );
+        // A script can; the owner and everyone else are told, and the version steps.
+        assert_eq!(
+            handle.set_car_looks(car.id, set(7, 0x1001, Some(30))),
+            Ok(1)
+        );
+        for c in [&a, &b] {
+            let seen = wait_for(c, |v| {
+                v.objects.get(&car.id).is_some_and(|o| o.looks.is_some())
+            })
+            .objects[&car.id]
+                .looks
+                .clone()
+                .unwrap();
+            assert_eq!(
+                (seen.version, seen.model, seen.kit, seen.dirt_level),
+                (1, car.model, 7, Some(30))
+            );
+            assert_eq!(seen.parts[0], (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x1001));
+        }
+        assert_eq!(
+            handle.set_car_looks(car.id, set(7, 0x1001, Some(30))),
+            Ok(1),
+            "the same looks are no revision"
+        );
+        assert_eq!(
+            handle.set_car_looks(car.id, set(7, 0x1002, Some(30))),
+            Ok(2)
+        );
+        wait_for(&a, |v| {
+            v.objects
+                .get(&car.id)
+                .and_then(|o| o.looks.as_ref())
+                .is_some_and(|l| l.version == 2)
+        });
+        assert_eq!(handle.car_looks(car.id).map(|l| l.version), Some(2));
+        // The same looks again told nobody: each game was sent version 1, then 2, and no second 1.
+        for c in [&a, &b] {
+            let mut sent = Vec::new();
+            until(|| {
+                sent.extend(c.events().into_iter().filter_map(|e| match e {
+                    Event::Object(o) if o.id == car.id => o.looks.map(|l| l.version),
+                    _ => None,
+                }));
+                sent.last() == Some(&2)
+            });
+            assert_eq!(sent, [1, 2], "an unchanged set sends nothing");
+        }
+        // The owner's own later readings still go through, above the script's version.
+        a.vehicle_looks(
+            car.id,
+            VehicleLooks {
+                version: 3,
+                model: car.model,
+                ..set(7, 0x1003, None)
+            },
+        );
+        wait_for(&b, |v| {
+            v.objects
+                .get(&car.id)
+                .and_then(|o| o.looks.as_ref())
+                .is_some_and(|l| l.version == 3)
+        });
+        assert_eq!(handle.set_car_looks(car.id, set(7, 0x1004, None)), Ok(4));
+
+        // A game from before this cannot be trusted to bring its car to the looks: refused, nothing stored or sent.
+        assert_eq!(
+            handle.set_car_looks(old_car.id, set(7, 0x1001, None)),
+            Err("its owner's game is too old to take looks")
+        );
+        assert_eq!(handle.car_looks(old_car.id), None);
+        assert_eq!(
+            handle.set_car_looks(9999, set(7, 0x1001, None)),
+            Err("no such object")
+        );
+        assert_eq!(
+            handle.set_car_looks(car.id, set(0, 0, None)),
+            Err("a hash is not valid")
+        );
+        assert_eq!(
+            handle.set_car_looks(car.id, set(0, 0x1001, None)),
+            Err("a kit is needed")
+        );
+        assert_eq!(handle.car_looks(car.id).map(|l| l.version), Some(4));
+    }
+
+    #[test]
     fn manual_vehicle_paint_relays_and_replays_to_late_joiner() {
         let (_rt, _server, addr) = serve();
         let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
@@ -1743,6 +2100,67 @@ mod tests {
         sample(PlayerState{seq:4,pos:[2.,0.,0.],..driver});
         b.take(car.id);
         assert_eq!(wait_for(&c,|v|v.objects[&car.id].owner==bid).objects[&car.id].owner,bid);
+    }
+
+    #[test]
+    fn wanted_stars_only_reach_other_seats_in_the_same_shared_vehicle() {
+        let (_rt, server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (driver, rider, nearby) = (join("driver"), join("rider"), join("nearby"));
+        let a = wait_for(&driver, |v| v.players.len() == 2).id.unwrap();
+        let b = id_of(&rider);
+        let c = id_of(&nearby);
+        assert_ne!(driver.view().mod_bits & world::SHARED_WANTED, 0);
+        driver.spawn_object(ObjectKind::Vehicle, 99, [0.; 3], 0.);
+        nearby.spawn_object(ObjectKind::Vehicle, 99, [1., 0., 0.], 0.);
+        let cars = wait_for(&rider, |v| v.objects.len() == 2).objects;
+        let car_of = |owner| cars.values().find(|o| o.owner == owner).unwrap().id;
+        let car = car_of(a);
+        let other = car_of(c);
+        let driving = PlayerState {
+            seq: 1, health: 100, seat: -1, vehicle: 99, seat_parent: car,
+            flags: flags::DRIVER | flags::IN_VEHICLE, ..Default::default()
+        };
+        driver.send_state(driving);
+        rider.send_state(PlayerState { seat: 0, flags: flags::IN_VEHICLE, ..driving });
+        nearby.send_state(PlayerState { seat_parent: other, ..driving });
+        let h = server.handle();
+        until(|| h.seat(a) == Some(Some((car, true))) && h.seat(b) == Some(Some((car, false)))
+            && h.seat(c) == Some(Some((other, true))));
+        // Reliable messages from a given connection are processed in order.
+        // The extra spawn lets us wait until both reports reached the server.
+        driver.report_wanted(car, 3);
+        driver.spawn_object(ObjectKind::Vehicle, 100, [0.; 3], 0.);
+        nearby.report_wanted(car, 6);
+        nearby.spawn_object(ObjectKind::Vehicle, 101, [0.; 3], 0.);
+        assert_eq!(wait_for(&rider, |v| v.objects.len() == 4).objects.len(), 4);
+        rider.report_wanted(car, 0);
+        let v = wait_for(&rider, |v| v.shared_wanted.is_some());
+        assert_eq!(v.shared_wanted.map(|(o, from, n, _)| (o, from, n)), Some((car, a, 3)));
+        assert!(nearby.view().shared_wanted.is_none());
+        assert!(driver.view().shared_wanted.is_none());
+        // A passenger can also pass a higher level to the driver.
+        rider.report_wanted(car, 4);
+        rider.spawn_object(ObjectKind::Vehicle, 102, [0.; 3], 0.);
+        assert_eq!(wait_for(&driver, |v| v.objects.len() == 5).objects.len(), 5);
+        driver.report_wanted(car, 3);
+        let v = wait_for(&driver, |v| v.shared_wanted.is_some());
+        assert_eq!(v.shared_wanted.map(|(o, from, n, _)| (o, from, n)), Some((car, b, 4)));
+    }
+
+    #[test]
+    fn a_server_with_wanted_off_welcomes_without_shared_wanted() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, wanted: false, ..Default::default() };
+        let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
+        let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
+        let v = wait_for(&c, |v| v.id.is_some());
+        assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::RADIO_VOICE, "the other features stay");
+        // The default server takes it up.
+        let (_rt, _on, addr) = serve();
+        let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
+        assert_ne!(wait_for(&c, |v| v.id.is_some()).mod_bits & world::SHARED_WANTED, 0);
     }
 
     #[test]

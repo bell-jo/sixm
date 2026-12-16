@@ -284,6 +284,9 @@ pub enum ImpactKind {
 /// `REPLICATION.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Impact {
+    /// Correlates an optional owner pose receipt, never a damage source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shove_id: Option<u32>,
     pub target: EntityRef,
     pub kind: ImpactKind,
     /// Health to take off (0: no damage, a push).
@@ -309,9 +312,19 @@ fn no_bone() -> i32 {
 }
 
 impl Impact {
+    pub fn player_push(&self) -> bool {
+        self.kind == ImpactKind::Push && matches!(self.target, EntityRef::Player(_))
+    }
+
+    pub fn valid_shove(&self) -> bool {
+        let [x,y,z] = self.impulse;
+        self.player_push() && self.damage == 0 && z == 0. && x.hypot(y) <= 2.001
+            && self.at.iter().all(|v| v.is_finite())
+    }
+
     /// A hit for `damage` on player `target`'s ped: the plainest impact.
     pub fn hit(target: u32, kind: ImpactKind, damage: i32, weapon: u64, at: [f32; 3]) -> Impact {
-        Impact { target: EntityRef::Player(target), kind, damage, weapon, bone: -1, at, impulse: [0.0; 3], ragdoll: false }
+        Impact { shove_id: None, target: EntityRef::Player(target), kind, damage, weapon, bone: -1, at, impulse: [0.0; 3], ragdoll: false }
     }
 }
 
@@ -589,6 +602,73 @@ impl NetObject {
         self.looks = Some(looks);
         LooksCacheResult::Updated
     }
+
+    /// Replaces the looks of this car with `set` (a script's: its version and
+    /// model are ignored) and returns the version now stored. Setting what is
+    /// already stored changes nothing, and dirt left out stays as stored.
+    /// Refuses what a client could not send: not a car, no kit (a game fits nothing for a kit that is not the
+    /// model's own), too many parts, a part with no slot or item, a slot or
+    /// an item twice, or nothing at all. The preset is not a script's to set:
+    /// no game applies one from remote data, so what is stored stays.
+    pub(crate) fn set_looks(&mut self, set: VehicleLooks) -> Result<u32, &'static str> {
+        if self.kind != ObjectKind::Vehicle || self.street.is_some() {
+            return Err("not a car");
+        }
+        if set.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
+        let bad = |v: u32| v == 0 || v == u32::MAX;
+        if set.kit == u32::MAX || set.parts.iter().any(|&(slot, item)| bad(slot) || bad(item)) {
+            return Err("a hash is not valid");
+        }
+        if set.kit == 0 {
+            return Err("a kit is needed");
+        }
+        let mut items: Vec<u32> = set.parts.iter().map(|p| p.1).collect();
+        items.sort_unstable();
+        if items.windows(2).any(|w| w[0] == w[1]) {
+            return Err("an item is listed twice");
+        }
+        let mut slots: Vec<u32> = set.parts.iter().map(|p| p.0).collect();
+        slots.sort_unstable();
+        if slots.windows(2).any(|w| w[0] == w[1]) {
+            return Err("a slot is listed twice");
+        }
+        let prev = self.looks.as_ref().map_or(0, |l| l.version);
+        let last = self.looks.as_ref().filter(|l| l.kit == set.kit);
+        let mut parts = set.parts;
+        if let Some(last) = last {
+            parts.extend(last.parts.iter().copied().filter(|(slot, item)| {
+                slots.binary_search(slot).is_err() && items.binary_search(item).is_err()
+            }));
+        }
+        if parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
+        // A set that gives no dirt leaves the stored dirt as it is.
+        let dirt_level = set.dirt_level.or(self.looks.as_ref().and_then(|l| l.dirt_level));
+        let looks = VehicleLooks {
+            version: prev.max(1),
+            model: self.model,
+            preset: self.looks.as_ref().map_or(0, |l| l.preset),
+            kit: set.kit,
+            parts,
+            parts_complete: last.is_none_or(|l| l.parts_complete),
+            extras_mask: last.and_then(|l| l.extras_mask),
+            dirt_level,
+        };
+        let Some(canon) = looks.checked() else {
+            return Err("no looks given");
+        };
+        if self.looks.as_ref().is_some_and(|l| *l == canon) {
+            return Ok(prev);
+        }
+        let version = prev.checked_add(1).ok_or("looks can not change again")?;
+        match self.cache_looks(self.owner, VehicleLooks { version, ..canon }) {
+            LooksCacheResult::Updated => Ok(version),
+            _ => Err("no looks given"),
+        }
+    }
 }
 
 
@@ -662,6 +742,8 @@ pub struct ThingMotion { pub id:u64, pub rev:u64, pub seq:u32, pub pos:[f32;3] }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// SHARED_WANTED only. Our own stars in the shared vehicle we occupy.
+    Wanted { object: u32, level: u8 },
     Things { action: ThingAction },
     /// First thing sent: who this is (name, public key hex) and the version.
     Hello {
@@ -706,6 +788,7 @@ pub enum ClientMsg {
     /// We did something to an entity that isn't ours (we hit, shot or shoved
     /// its clone): for its owner to apply.
     Impact { impact: Impact },
+    ShovePose { to: u32, contact: u32, seq: u32 },
     /// Our player started a melee attack, at player `target` if one
     /// (their ped, or their puppet here): every other game has our puppet
     /// swing the same way. The damage comes as an [`ClientMsg::Impact`].
@@ -751,6 +834,8 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// SHARED_WANTED only. A higher level from another confirmed occupant.
+    Wanted { object: u32, from: u32, level: u8 },
     Thing { item: SmallThing },
     ThingGone { id: u64, rev: u64 },
     ModPage { page: crate::world::Page },
@@ -777,6 +862,10 @@ pub enum ServerMsg {
         // Never accept the earlier Hat/Bottle "things" flag as this schema.
         #[serde(rename="held_v2", default, skip_serializing_if="Option::is_none")]
         things: Option<bool>,
+        /// The server's build, when it lets in only games on that build
+        /// ([`crate::same_build`]). A game stays on it while it plays here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        same_build: Option<u32>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -800,6 +889,7 @@ pub enum ServerMsg {
     World { world: World },
     /// Player `from` did this to an entity of ours: apply it.
     Impact { from: u32, impact: Impact },
+    ShovePose { from: u32, contact: u32, seq: u32 },
     /// Player `from` started a melee attack, at player `target` if one.
     Melee { from: u32, target: Option<u32> },
     /// What player `from` wears.
@@ -2254,6 +2344,123 @@ mod vehicle_paint_tests {
     }
 
     #[test]
+    fn a_scripts_looks_are_checked_versioned_and_stored_for_the_owner() {
+        let car = || -> NetObject {
+            serde_json::from_str(
+                r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#,
+            )
+            .unwrap()
+        };
+        let set = |kit: u32, parts: Vec<(u32, u32)>| VehicleLooks {
+            kit,
+            parts,
+            ..VehicleLooks::default()
+        };
+        let mut o = car();
+        assert_eq!(
+            o.set_looks(set(5, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x10)])),
+            Ok(1)
+        );
+        let stored = o.looks.clone().unwrap();
+        assert_eq!(
+            (
+                stored.version,
+                stored.model,
+                stored.kit,
+                stored.parts_complete
+            ),
+            (1, 77, 5, true)
+        );
+        // The same again changes nothing; any other change is the next version.
+        assert_eq!(
+            o.set_looks(set(5, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x10)])),
+            Ok(1)
+        );
+        assert_eq!(o.looks, Some(stored));
+        assert_eq!(
+            o.set_looks(set(5, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x11)])),
+            Ok(2)
+        );
+        // The script's version and model are not trusted; dirt is kept.
+        let sneaky = VehicleLooks {
+            version: 40,
+            model: 99,
+            dirt_level: Some(200),
+            ..set(5, vec![(1, 2)])
+        };
+        assert_eq!(o.set_looks(sneaky), Ok(3));
+        let stored = o.looks.as_ref().unwrap();
+        assert_eq!(
+            (stored.version, stored.model, stored.dirt_level),
+            (3, 77, Some(200))
+        );
+
+        // What a game would not have sent is refused, and nothing changes.
+        let before = o.looks.clone();
+        let many = (1..=MAX_VEHICLE_LOOKS_PARTS as u32 + 1)
+            .map(|i| (i, i))
+            .collect();
+        for (bad, why) in [
+            (set(5, many), "too many parts"),
+            (set(5, vec![(0, 1)]), "a hash is not valid"),
+            (set(5, vec![(1, u32::MAX)]), "a hash is not valid"),
+            (set(u32::MAX, vec![(1, 2)]), "a hash is not valid"),
+            (set(5, vec![(1, 7), (2, 7)]), "an item is listed twice"),
+            (set(5, vec![(1, 7), (1, 8)]), "a slot is listed twice"),
+            (set(0, vec![(1, 2)]), "a kit is needed"),
+            (set(0, vec![]), "a kit is needed"),
+        ] {
+            assert_eq!(o.set_looks(bad), Err(why));
+        }
+        assert_eq!(o.looks, before);
+        let full = (1..=MAX_VEHICLE_LOOKS_PARTS as u32)
+            .map(|i| (i, i))
+            .collect();
+        assert_eq!(o.set_looks(set(5, full)), Ok(4));
+        // A set with no dirt leaves the stored dirt as it is, and then the same set is no revision.
+        assert_eq!(o.looks.as_ref().and_then(|l| l.dirt_level), Some(200));
+        let again = o.looks.clone();
+        let full = (1..=MAX_VEHICLE_LOOKS_PARTS as u32).map(|i| (i, i)).collect();
+        assert_eq!(o.set_looks(set(5, full)), Ok(4));
+        assert_eq!(o.looks, again);
+        // The preset a car was read with stays, so a set of the same looks is no new revision.
+        let mut read = car();
+        read.looks = Some(VehicleLooks { version: 3, model: 77, kit: 5, preset: 9, parts: vec![(1, 2)], ..VehicleLooks::default() });
+        assert_eq!(read.set_looks(set(5, vec![(1, 2)])), Ok(3));
+        assert_eq!(read.looks.as_ref().map(|l| l.preset), Some(9));
+
+        let old = read.looks.as_mut().unwrap();
+        old.parts_complete = false;
+        old.parts = vec![(1, 2), (3, 4), (5, 6)];
+        assert_eq!(read.set_looks(set(5, vec![(3, 8)])), Ok(4));
+        let kept = read.looks.as_ref().unwrap();
+        assert_eq!(kept.parts, [(1, 2), (3, 8), (5, 6)]);
+        assert!(!kept.parts_complete);
+        assert_eq!(read.set_looks(set(5, vec![(7, 8)])), Ok(5));
+        assert_eq!(read.looks.as_ref().unwrap().parts, [(1, 2), (5, 6), (7, 8)]);
+
+        // Only a car a game runs: a person, and ambient traffic.
+        let mut ped = car();
+        ped.kind = ObjectKind::Ped;
+        assert_eq!(ped.set_looks(set(5, vec![(1, 2)])), Err("not a car"));
+        let mut street = car();
+        street.street = Some((2, 1, 1));
+        assert_eq!(street.set_looks(set(5, vec![(1, 2)])), Err("not a car"));
+        // The last version cannot be passed.
+        let mut worn = car();
+        worn.looks = Some(VehicleLooks {
+            version: u32::MAX,
+            model: 77,
+            kit: 1,
+            ..VehicleLooks::default()
+        });
+        assert_eq!(
+            worn.set_looks(set(5, vec![(1, 2)])),
+            Err("looks can not change again")
+        );
+    }
+
+    #[test]
     fn vehicle_looks_is_optional_and_old_and_new_wire_formats_interoperate() {
         let old_obj = r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#;
         let mut o: NetObject = serde_json::from_str(old_obj).unwrap();
@@ -2304,7 +2511,7 @@ mod vehicle_paint_tests {
             objects: vec![o.clone()],
             resources: Vec::new(),
             street_session: None,
-            vehicle_looks: Some(true), mod_v1: Some(1), things: None,
+            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None,
         };
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -2314,6 +2521,42 @@ mod vehicle_paint_tests {
         let legacy_msg: LegacyServerMsg =
             serde_json::from_value(serde_json::to_value(&new_welcome).unwrap()).unwrap();
         assert!(matches!(legacy_msg, LegacyServerMsg::Welcome { id: 1, objects } if objects.len() == 1));
+    }
+
+    /// A server's own-build rule is one more optional field of the welcome:
+    /// an older game reads the welcome without it, a newer game reads an older
+    /// server's welcome as "any build", and a server that has no such rule
+    /// sends the welcome byte for byte as before.
+    #[test]
+    fn the_servers_own_build_in_the_welcome_is_optional_both_ways() {
+        let welcome = |same_build| ServerMsg::Welcome {
+            id: 1,
+            players: Vec::new(),
+            world: World::default(),
+            objects: Vec::new(),
+            resources: Vec::new(),
+            street_session: None,
+            vehicle_looks: None,
+            mod_v1: None,
+            things: None,
+            same_build,
+        };
+        let plain = serde_json::to_string(&welcome(None)).unwrap();
+        assert!(!plain.contains("same_build"), "{plain}");
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&plain).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        // A server from before the rule.
+        let old = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true},"objects":[]}"#;
+        assert!(matches!(serde_json::from_str::<ServerMsg>(old).unwrap(), ServerMsg::Welcome { same_build: None, .. }));
+        let strict = serde_json::to_string(&welcome(Some(193))).unwrap();
+        assert!(matches!(serde_json::from_str::<ServerMsg>(&strict).unwrap(), ServerMsg::Welcome { same_build: Some(193), .. }));
+        // A game from before the rule: it knows none of the newer fields.
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Welcome { id: u32 },
+        }
+        let Before::Welcome { id } = serde_json::from_str(&strict).unwrap();
+        assert_eq!(id, 1);
     }
 
     #[test]
