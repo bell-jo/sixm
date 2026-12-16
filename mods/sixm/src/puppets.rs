@@ -1441,6 +1441,8 @@ struct Puppet {
     /// Its owner's last state with the weapon up ([`weapon_up`]).
     aim_kept: Option<AimKept>,
     player_hard_floor_since: Option<Instant>,
+    /// A still owner's spell and where its copy was last settled ([`Settle`]).
+    settle: Settle,
     /// The last round trip to this player, for what is reported.
     last_rtt_ms: f32,
     still_since: Option<Instant>,
@@ -1548,7 +1550,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), settle: Settle::default() }
     }
 }
 
@@ -5280,6 +5282,296 @@ fn fight_event_guard_expires_even_if_every_step_aims_or_crouches() {
     }
 }
 
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    /// The #388 capture: the copy's walk arrived (0.40 m across, inside
+    /// `ARRIVE_M`) with its seated owner 0.44 m below, still for 1.2 s.
+    fn capture() -> SettleCase {
+        SettleCase {
+            flags: 0, health: 200, speed: 0.0, vertical_speed: 0.0, posed: true,
+            still_for: Duration::from_millis(1200), copy_speed: 0.0,
+            flat: 0.40, dz: -0.44, error: 0.6, snap: SNAP_ON_FOOT, reacting: false,
+            swinging: false, settled: false,
+        }
+    }
+
+    #[test]
+    fn a_still_posed_owner_the_walk_counts_as_arrived_is_settled() {
+        assert!(foot_settle_due(&capture()));
+    }
+
+    #[test]
+    fn a_fight_hold_does_not_block_it() {
+        // The hold is not an input: a punched, half-seated copy (flat 0.20) is settled.
+        assert!(foot_settle_due(&SettleCase { flat: 0.20, ..capture() }));
+    }
+
+    #[test]
+    fn it_is_not_due_when_the_owner_is_not_at_rest() {
+        let c = capture;
+        assert!(!foot_settle_due(&SettleCase { still_for: Duration::from_millis(500), ..c() }));
+        assert!(!foot_settle_due(&SettleCase { speed: 0.4, ..c() }));
+        for flag in [flags::WALKING, flags::RUNNING, flags::SPRINTING, flags::JUMPING,
+            flags::CLIMBING, flags::VAULTING, flags::IN_AIR, flags::RAGDOLL, flags::DEAD,
+            flags::IN_VEHICLE, flags::DRIVER] {
+            assert!(!foot_settle_due(&SettleCase { flags: flag, ..c() }), "flag {flag}");
+        }
+        assert!(!foot_settle_due(&SettleCase { health: 0, ..c() }));
+        assert!(!foot_settle_due(&SettleCase { vertical_speed: 1.5, ..c() }));
+        assert!(!foot_settle_due(&SettleCase { posed: false, ..c() }));
+    }
+
+    #[test]
+    fn it_is_not_due_when_the_copy_is_fine_or_busy() {
+        let c = capture;
+        assert!(!foot_settle_due(&SettleCase { copy_speed: 1.0, ..c() }));
+        assert!(!foot_settle_due(&SettleCase { flat: 0.10, dz: 0.10, ..c() }));
+        assert!(!foot_settle_due(&SettleCase { error: SNAP_ON_FOOT + 1.0, ..c() }));
+        assert!(!foot_settle_due(&SettleCase { reacting: true, ..c() }));
+        assert!(!foot_settle_due(&SettleCase { swinging: true, ..c() }));
+    }
+
+    #[test]
+    fn either_gap_is_enough() {
+        assert!(foot_settle_due(&SettleCase { flat: 0.20, dz: 0.0, ..capture() }));
+        assert!(foot_settle_due(&SettleCase { flat: 0.0, dz: 0.25, ..capture() }));
+        assert!(!foot_settle_due(&SettleCase { flat: 0.15, dz: 0.24, ..capture() }));
+    }
+
+    #[test]
+    fn a_settle_happens_once_per_still_spell() {
+        let (t, ped, spot) = (Instant::now(), Guid { low: 2, high: 0 }, Vector3::new(1.0, 2.0, 3.0));
+        let mut spell = Settle::default();
+        assert_eq!(spell.watch(t, ped, true, true, spot), Duration::ZERO);
+        let later = t + Duration::from_millis(1200);
+        assert!(spell.watch(later, ped, true, true, spot) >= SETTLE_STILL);
+        spell.at = Some(spot);
+        // Still the same spell: still marked settled, so not due again.
+        let again = later + Duration::from_secs(30);
+        assert!(spell.watch(again, ped, true, true, spot) >= SETTLE_STILL);
+        assert!(spell.at.is_some());
+        assert!(!foot_settle_due(&SettleCase { settled: spell.at.is_some(), ..capture() }));
+    }
+
+    #[test]
+    fn the_settle_rearms_the_tick_the_owner_moves() {
+        let (t, ped, spot) = (Instant::now(), Guid { low: 2, high: 0 }, Vector3::new(1.0, 2.0, 3.0));
+        let settled = |t0: Instant| {
+            let mut spell = Settle::default();
+            spell.watch(t0, ped, true, true, spot);
+            spell.at = Some(spot);
+            spell
+        };
+        // Not at rest (speed, a flag, RAGDOLL all say so).
+        let mut spell = settled(t);
+        assert_eq!(spell.watch(t, ped, false, true, spot), Duration::ZERO);
+        assert!(spell.at.is_none() && spell.since.is_none());
+        // The place moves more than ARRIVE_M.
+        let mut spell = settled(t);
+        let off = Vector3::new(1.5, 2.0, 3.0);
+        assert_eq!(spell.watch(t + Duration::from_secs(5), ped, true, true, off), Duration::ZERO);
+        assert!(spell.at.is_none());
+        // A small drift keeps the spell.
+        let mut spell = settled(t);
+        spell.watch(t + Duration::from_secs(5), ped, true, true, Vector3::new(1.2, 2.0, 3.0));
+        assert!(spell.at.is_some());
+        // Another ped (removed, model swapped).
+        let mut spell = settled(t);
+        spell.watch(t + Duration::from_secs(5), Guid { low: 3, high: 0 }, true, true, spot);
+        assert!(spell.at.is_none());
+    }
+
+    /// `pose::posed` as the game frame sees it: a pose came under 150 ms ago
+    /// (`fresh_assignment`; the bones are written each frame from that pose).
+    fn posed_at(arrivals: &[u64], ms: u64) -> bool {
+        arrivals.iter().rev().find(|&&a| a <= ms).is_some_and(|a| ms - a <= 150)
+    }
+
+    /// Runs a seated, still owner for `secs` s at 60 frames a second with its
+    /// poses arriving at `arrivals` (ms); when the settle's 1 s is first met,
+    /// and how many lapses the spell rode out.
+    fn run(arrivals: &[u64], secs: u64) -> (Option<u64>, u32) {
+        let (t, ped, spot) = (Instant::now(), Guid { low: 2, high: 0 }, Vector3::new(1.0, 2.0, 3.0));
+        let (mut spell, mut met) = (Settle::default(), None);
+        for frame in 0..secs * 60 {
+            let ms = frame * 1000 / 60;
+            let posed = posed_at(arrivals, ms);
+            let still = spell.watch(t + Duration::from_millis(ms), ped, true, posed, spot);
+            // `foot_settle_due` wants the pose drawing it on that tick too.
+            if still >= SETTLE_STILL && posed && met.is_none() { met = Some(ms); }
+        }
+        (met, spell.lapses)
+    }
+
+    fn every(gap: u64, secs: u64) -> Vec<u64> { (0..=secs * 1000 / gap).map(|k| k * gap).collect() }
+
+    #[test]
+    fn a_still_owner_sent_at_386s_spacing_reaches_one_second() {
+        // #386 passes a still player's poses 90 ms apart (every other of ~45 ms),
+        // 135 ms when one is dropped across a step: both inside 150 ms.
+        for gap in [90, 100, 135] {
+            let (met, lapses) = run(&every(gap, 3), 3);
+            assert!(met.is_some_and(|m| (1000..1100).contains(&m)), "gap {gap}: {met:?}");
+            assert_eq!(lapses, 0, "gap {gap}");
+        }
+    }
+
+    #[test]
+    fn one_late_pose_does_not_restart_the_second() {
+        // 90 ms apart with one pose 250 ms late (a network stall) at 0.5 s:
+        // `posed` drops for ~100 ms; the spell rides it out and still meets 1 s.
+        let mut arrivals = every(90, 3);
+        arrivals.retain(|&a| a != 450 && a != 540);
+        arrivals.push(700);
+        arrivals.sort_unstable();
+        let (met, lapses) = run(&arrivals, 3);
+        assert!(met.is_some_and(|m| (1000..1100).contains(&m)), "{met:?}");
+        assert_eq!(lapses, 1);
+    }
+
+    #[test]
+    fn jittered_poses_every_other_one_late_still_reach_one_second() {
+        // Alternating 60 / 190 ms gaps (bunched by the network): posed lapses
+        // 40 ms each time, never near the grace.
+        let mut arrivals = vec![0u64];
+        while *arrivals.last().unwrap() < 3000 {
+            let n = arrivals.len();
+            arrivals.push(arrivals[n - 1] + if n % 2 == 1 { 60 } else { 190 });
+        }
+        let (met, _) = run(&arrivals, 3);
+        assert!(met.is_some_and(|m| (1000..1100).contains(&m)), "{met:?}");
+    }
+
+    #[test]
+    fn poses_gone_longer_than_the_grace_restart_the_spell() {
+        // Poses stop at 0.5 s for 0.9 s (a game let the body go): the spell
+        // starts over when they return, so 1 s counts from then.
+        let arrivals: Vec<u64> = (0..=5).map(|k| k * 90).chain((0..).map(|k| 1400 + k * 90).take_while(|&a| a < 4000)).collect();
+        let (met, _) = run(&arrivals, 4);
+        let met = met.expect("meets 1 s once poses return");
+        assert!((1400 + 1000 - 22..1400 + 1000 + 150).contains(&met), "{met}");
+    }
+
+    #[test]
+    fn the_late_pose_does_drop_posed_for_a_moment() {
+        // The premise: 90 ms spacing is posed throughout; a 250 ms gap is not.
+        let steady = every(90, 3);
+        assert!((0..3000).all(|ms| posed_at(&steady, ms)));
+        let mut late = steady.clone();
+        late.retain(|&a| a != 450 && a != 540);
+        late.push(700);
+        late.sort_unstable();
+        assert!((450..700).any(|ms| !posed_at(&late, ms)));
+    }
+
+    #[test]
+    fn the_owner_flags_and_pose_decide_rest() {
+        assert!(settle_owner_still(&capture()));
+        assert!(!settle_owner_still(&SettleCase { flags: flags::RAGDOLL, ..capture() }));
+        assert!(!settle_owner_still(&SettleCase { posed: false, ..capture() }));
+    }
+}
+
+/// A copy off its still owner by more than this across (m) is settled (#388).
+const SETTLE_XY_M: f32 = 0.15;
+/// How long the owner must have been at rest before its copy is settled.
+const SETTLE_STILL: Duration = Duration::from_secs(1);
+/// How long the pose may not draw a still owner before the 1 s starts over:
+/// past a still player's poses ~90-135 ms apart (`larp-net` idle.rs) plus a
+/// late one, and short of the 500 ms after which a game lets the body go.
+const SETTLE_POSE_GRACE: Duration = Duration::from_millis(400);
+
+/// What a still, posed owner and its copy look like on one tick.
+#[derive(Clone, Copy)]
+struct SettleCase {
+    flags: u16,
+    health: i16,
+    speed: f32,
+    vertical_speed: f32,
+    posed: bool,
+    /// How long the owner has been at rest ([`Settle::watch`]).
+    still_for: Duration,
+    copy_speed: f32,
+    /// The owner's place across from the copy, and up (owner minus copy).
+    flat: f32,
+    dz: f32,
+    /// The copy's whole distance from the owner's place, and the put distance.
+    error: f32,
+    snap: f32,
+    reacting: bool,
+    swinging: bool,
+    /// Already settled this still spell.
+    settled: bool,
+}
+
+/// The owner is on foot, alive, on the ground and at rest, and the pose is
+/// drawing its body: a seated player's sent place stays put.
+fn settle_owner_still(c: &SettleCase) -> bool {
+    const MOVING: u16 = flags::WALKING | flags::RUNNING | flags::SPRINTING | flags::IN_VEHICLE
+        | flags::DRIVER | flags::JUMPING | flags::DEAD | flags::RAGDOLL | flags::CLIMBING
+        | flags::VAULTING | flags::IN_AIR;
+    c.flags & MOVING == 0 && c.health > 0 && c.speed < crate::walk::MOVING_OFF_MPS
+        && !player_airborne(c.flags, c.vertical_speed) && c.posed
+}
+
+/// Whether the copy is far enough off its owner's place to settle.
+fn settle_gap(flat: f32, dz: f32) -> bool {
+    flat > SETTLE_XY_M || dz.abs() >= crate::walk::CONVERGE_Z_DEADBAND_M
+}
+
+/// A still owner's copy that sits off its place is put on it, whatever the
+/// walk says (its walk counts a 0.4 m gap as arrived, `ARRIVE_M`). A fight
+/// hold does not block it; a hit reaction or a swing does, and a copy still
+/// moving is left to arrive.
+fn foot_settle_due(c: &SettleCase) -> bool {
+    !c.settled && settle_owner_still(c) && c.still_for >= SETTLE_STILL
+        && c.copy_speed < crate::walk::MOVING_OFF_MPS
+        && settle_gap(c.flat, c.dz) && c.error < c.snap
+        && !c.reacting && !c.swinging
+}
+
+/// One still spell of an owner: when it began, and the place its copy was
+/// settled on (once).
+#[derive(Default, Debug)]
+struct Settle {
+    ped: Option<Guid>,
+    since: Option<Instant>,
+    at: Option<Vector3>,
+    /// Since when the pose has not been drawing the owner, inside the spell.
+    unposed: Option<Instant>,
+    /// How many such lapses the spell has ridden out.
+    lapses: u32,
+}
+
+impl Settle {
+    /// A new spell begins when the owner is not at rest (a speed, a move flag,
+    /// `RAGDOLL`, `DEAD`, a vehicle), a handback runs (the caller says not at
+    /// rest), the pose has not drawn it for longer than [`SETTLE_POSE_GRACE`],
+    /// the copy is another ped (removed, model swapped), or the owner's place
+    /// moves more than `ARRIVE_M` from the settled one. `posed` is
+    /// `pose::posed`, which wants a pose under 150 ms old: a still player's
+    /// poses come ~90-135 ms apart (the server's `CALM_APART`), so one late
+    /// pose drops it for a moment, and that must not restart the 1 s.
+    /// Returns how long the owner has been at rest.
+    fn watch(&mut self, now: Instant, ped: Guid, at_rest: bool, posed: bool, target: Vector3) -> Duration {
+        let unposed = if posed { None } else { Some(self.unposed.unwrap_or(now)) };
+        let lost = unposed.is_some_and(|from| now.saturating_duration_since(from) > SETTLE_POSE_GRACE);
+        let at_rest = at_rest && !lost;
+        let moved = self.at.is_some_and(|at| at.distance(target) > crate::walk::ARRIVE_M);
+        if !at_rest || moved || self.ped != Some(ped) {
+            // The lapse is kept: a pose that stays gone does not restart the spell each tick.
+            *self = Settle { ped: Some(ped), unposed, ..Default::default() };
+        } else {
+            if unposed.is_none() && self.unposed.is_some() { self.lapses += 1; }
+            self.unposed = unposed;
+        }
+        if !at_rest { return Duration::ZERO; }
+        now.saturating_duration_since(*self.since.get_or_insert(now))
+    }
+}
+
 fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_replica: bool, waits: FootWaits) {
     let Some(at) = game::coords(m, ped) else { return };
     let target = v3(s.pos);
@@ -5347,6 +5639,23 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
             return;
         }
     }
+    // The owner at rest and posed: for how long, and is its copy off its place.
+    let mut case = SettleCase {
+        flags: s.flags, health: s.health, speed: s.speed, vertical_speed: s.velocity[2],
+        posed: player_replica && p.owner.is_some_and(|id| crate::pose::posed(id, ped, None)),
+        still_for: Duration::ZERO, copy_speed: 0.0, flat: flat_error, dz: sunk, error, snap,
+        reacting, swinging: swing_owns_tasks(p, now), settled: false,
+    };
+    // At rest by what the state says; the pose is judged by the spell, which
+    // rides out a late one (#386 sends a still player's poses ~100 ms apart).
+    let at_rest = player_replica && p.handback == Handback::Idle
+        && settle_owner_still(&SettleCase { posed: true, ..case });
+    case.still_for = p.settle.watch(now, ped, at_rest, case.posed, target);
+    case.settled = p.settle.at.is_some();
+    if case.still_for >= SETTLE_STILL && !case.settled && settle_gap(flat_error, sunk) {
+        case.copy_speed = world::speed(m, ped);
+    }
+    let settle = foot_settle_due(&case);
     // The take-off code clears this whenever it takes the copy over (a
     // ragdoll, a swing, a jump or climb) or hands it back on landing; on main
     // it is `tasked`. Here the walk order lives in `p.walk`, so the same signal
@@ -5470,6 +5779,16 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         p.fought_at = Some(now);
     }
     let hold = player_replica && !swinging && !reacting && p.fought_at.is_some();
+    if settle && world::set_coords_heading_no_offset(m, ped, target, s.heading).is_some() {
+        p.settle.at = Some(target);
+        p.walk.reset(m, Some(ped));
+        p.doing = "settled where its still owner is";
+        if crate::pvplog::on() {
+            crate::pvplog::line("foot_settle", &format!("id={} flat={flat_error:.2} dz={sunk:.2} still_for={}ms lapses={}",
+                p.owner.map_or(-1, i64::from), case.still_for.as_millis(), p.settle.lapses));
+        }
+        return;
+    }
     p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica, foot_move_ready(p.move_refused_at, now), hold);
 }
 
