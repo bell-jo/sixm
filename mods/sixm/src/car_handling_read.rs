@@ -14,13 +14,16 @@
 //! the first bytes of the three functions it calls and the size and name hash of
 //! each section's format record are all checked first, as `vehicle_lights.rs`
 //! checks its lights part. If any check fails, or any pointer is odd, it gives
-//! nothing and says why. Every read goes through `ReadProcessMemory` on our own
-//! process, so an unmapped page is a refusal and not a crash.
+//! nothing and says why. Every read of memory goes through `ReadProcessMemory` on
+//! our own process, so an unmapped page is a refusal and not a crash. Three of
+//! the game's own functions are also called (see `read_live`): the guid to
+//! entity resolver and the two getters. What goes in is checked first, and what
+//! comes out is only read.
 //!
 //! Only fields whose offset and name were both read in the title's format table
 //! are given. Values are as the game stores them (no unit is changed).
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use larp_mod_api::{Guid, Mod, game};
 
@@ -59,6 +62,13 @@ const GET_C10_BYTES: [u8; 24] = [
 const OFF_ENTITY_TYPE: usize = 0x30;
 #[cfg_attr(test, allow(dead_code))]
 const OFF_ENTITY_ID: usize = 0x9C;
+/// What both getters check first on the entity id they are given: the kind bits
+/// (`and eax, 0x3E0000; cmp eax, 0x40000`, the opening bytes that
+/// `GET_C17_BYTES` and `GET_C10_BYTES` pin). The same test as `carinput.rs`.
+#[cfg_attr(test, allow(dead_code))]
+const ID_KIND_MASK: u32 = 0x003E_0000;
+#[cfg_attr(test, allow(dead_code))]
+const ID_KIND_VEHICLE: u32 = 0x0004_0000;
 
 /// C17: the hash table's group count (a power of two) and its groups.
 const C17_COUNT: usize = 0x30;
@@ -377,7 +387,7 @@ pub(crate) struct Probe {
     pub axle_word: Option<u32>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Clone, Debug)]
 pub(crate) struct Reading {
     pub sections: Vec<(&'static str, Vec<(&'static str, Val)>)>,
     /// Sections this car's map did not give or that read oddly.
@@ -488,9 +498,18 @@ fn build_ok(mem: &dyn Mem, base: usize) -> bool {
 #[cfg_attr(test, allow(dead_code))]
 struct GuidWords([u64; 2]);
 
+/// Whether `id` is the id of a vehicle: the test the getters make first.
+#[cfg_attr(test, allow(dead_code))]
+fn is_vehicle_id(id: u32) -> bool {
+    id & ID_KIND_MASK == ID_KIND_VEHICLE
+}
+
 /// The car's own handling, under the title's native lock. Read only.
 #[cfg(not(test))]
 fn read_live(veh: Guid) -> Result<Reading, String> {
+    if !veh.is_some() {
+        return Err("The car could not be found.".to_owned());
+    }
     let words = GuidWords([veh.low, veh.high]);
     crate::pool::with_native_lock(|base| {
         let mem = Own;
@@ -498,8 +517,20 @@ fn read_live(veh: Guid) -> Result<Reading, String> {
             return Err("Handling is not read on this game build.".to_owned());
         }
         // SAFETY: the build stamp and the first bytes of all three functions were
-        // checked just above; this runs under the native lock, and everything the
-        // functions return is only read, through `ReadProcessMemory`.
+        // checked just above, and this runs under the native lock, so the car
+        // cannot go between the steps. Memory is only READ, through
+        // `ReadProcessMemory`, but three game functions are CALLED here:
+        //  - the resolver takes a guid and gives the entity or 0. Every vehicle
+        //    native starts with it on a script's guid, `carinput.rs` calls it the
+        //    same way, and the burnout native built on it gives 0 for a missing
+        //    guid. This read has not been checked against the resolver's own code,
+        //    so it trusts nothing it returns: the entity must be at least 0x10000,
+        //    readable, of the vehicle type, or the read stops.
+        //  - the two getters take an entity id and give a pointer. The id is the
+        //    one just read from that live entity, and it is checked for the
+        //    vehicle kind first (the test they make as their first instructions).
+        //    What they return must be at least 0x10000 and is then only read,
+        //    never called or written.
         let (c17, c10) = unsafe {
             let resolve: extern "system" fn(*const GuidWords) -> usize =
                 std::mem::transmute(base + RESOLVE_VEH);
@@ -507,7 +538,8 @@ fn read_live(veh: Guid) -> Result<Reading, String> {
             let is_car = entity >= 0x10000 && rd::<1>(&mem, entity + OFF_ENTITY_TYPE) == Some([2]);
             let id = is_car
                 .then(|| rd_u32(&mem, entity + OFF_ENTITY_ID))
-                .flatten();
+                .flatten()
+                .filter(|id| is_vehicle_id(*id));
             let Some(id) = id else {
                 return Err("The car could not be found.".to_owned());
             };
@@ -530,14 +562,62 @@ fn read_live(_veh: Guid) -> Result<Reading, String> {
     Err("Handling is not read on this game build.".to_owned())
 }
 
-/// The car the player is in, or why not.
+/// The last reads, one per car, all from one frame. A script that polls every
+/// frame reads a car's memory once per frame; a second ask in that frame gets
+/// the same answer for free. Cleared when the frame changes, so nothing is
+/// older than the frame it was read in.
+#[derive(Default)]
+struct FrameCache {
+    frame: u64,
+    cars: Vec<(Guid, Result<Reading, String>)>,
+}
+
+/// Cars a frame can hold: the player is in one, so one in practice.
+const FRAME_CACHE_CARS: usize = 4;
+
+impl FrameCache {
+    /// The cached answer for `car` in `frame`, else `read`'s, kept for the rest
+    /// of the frame. The bool says whether `read` was called.
+    fn get(
+        &mut self,
+        frame: u64,
+        car: Guid,
+        read: impl FnOnce() -> Result<Reading, String>,
+    ) -> (Result<Reading, String>, bool) {
+        if self.frame != frame {
+            self.cars.clear();
+            self.frame = frame;
+        }
+        if let Some((_, got)) = self.cars.iter().find(|(g, _)| *g == car) {
+            return (got.clone(), false);
+        }
+        let got = read();
+        if self.cars.len() >= FRAME_CACHE_CARS {
+            drop(self.cars.remove(0));
+        }
+        self.cars.push((car, got.clone()));
+        (got, true)
+    }
+}
+
+static FRAME_CACHE: Mutex<Option<FrameCache>> = Mutex::new(None);
+
+/// The car the player is in, or why not. Read once per car per frame.
 pub(crate) fn current(m: &Mod) -> Result<(Reading, Option<u64>), String> {
     let car = game::player_ped(m)
         .and_then(|me| world::vehicle_of(m, me))
         .ok_or("You are not in a car.")?;
-    let reading = read_live(car)?;
-    trace(m, &reading, world::model_of(m, car));
-    Ok((reading, world::model_of(m, car)))
+    let model = world::model_of(m, car);
+    let (reading, fresh) = FRAME_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(FrameCache::default)
+        .get(m.tick_count(), car, || read_live(car));
+    let reading = reading?;
+    if fresh {
+        trace(m, &reading, model);
+    }
+    Ok((reading, model))
 }
 
 /// Whether `SIXM_HANDLING_TRACE=1` was set when the game started: a local check
@@ -997,6 +1077,70 @@ mod tests {
         // The first eight bytes are the same in both; the rest tells them apart.
         assert_eq!(GET_C17_BYTES[..8], GET_C10_BYTES[..8]);
         assert_ne!(GET_C17_BYTES, GET_C10_BYTES);
+    }
+
+    #[test]
+    fn only_a_vehicle_id_goes_to_the_getters() {
+        // The pinned opening of both getters is `and eax, MASK; cmp eax, KIND`.
+        for bytes in [GET_C17_BYTES, GET_C10_BYTES] {
+            assert_eq!(bytes[2], 0x25);
+            assert_eq!(bytes[3..7], ID_KIND_MASK.to_le_bytes());
+            assert_eq!(bytes[7], 0x3D);
+            assert_eq!(bytes[8..12], ID_KIND_VEHICLE.to_le_bytes());
+        }
+        assert!(is_vehicle_id(ID_KIND_VEHICLE | 0x1234));
+        assert!(!is_vehicle_id(0));
+        assert!(!is_vehicle_id(0x0002_0000 | 0x1234));
+        assert!(!is_vehicle_id(0x0008_0000));
+        assert!(!is_vehicle_id(u32::MAX));
+    }
+
+    fn guid(n: u64) -> Guid {
+        Guid { low: n, high: 1 }
+    }
+
+    #[test]
+    fn a_car_is_read_once_per_frame() {
+        let mut cache = FrameCache::default();
+        let mut reads = 0;
+        let mut ask = |cache: &mut FrameCache, frame, n| {
+            let (got, fresh) = cache.get(frame, guid(n), || {
+                reads += 1;
+                Ok(Reading::default())
+            });
+            assert!(got.is_ok());
+            fresh
+        };
+        // Polled many times in one frame: one read.
+        assert!(ask(&mut cache, 10, 1));
+        for _ in 0..50 {
+            assert!(!ask(&mut cache, 10, 1));
+        }
+        // Another car in the same frame is its own read, and is kept too.
+        assert!(ask(&mut cache, 10, 2));
+        assert!(!ask(&mut cache, 10, 2) && !ask(&mut cache, 10, 1));
+        // A new frame reads again, once.
+        assert!(ask(&mut cache, 11, 1));
+        assert!(!ask(&mut cache, 11, 1));
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn a_refusal_is_kept_for_the_frame_and_the_cache_stays_small() {
+        let mut cache = FrameCache::default();
+        let mut reads = 0;
+        for _ in 0..5 {
+            let (got, _) = cache.get(7, guid(1), || {
+                reads += 1;
+                Err("The game is not ready.".to_owned())
+            });
+            assert_eq!(got.unwrap_err(), "The game is not ready.");
+        }
+        assert_eq!(reads, 1);
+        for n in 0..20 {
+            let _ = cache.get(7, guid(100 + n), || Ok(Reading::default()));
+        }
+        assert!(cache.cars.len() <= FRAME_CACHE_CARS);
     }
 
     #[test]
