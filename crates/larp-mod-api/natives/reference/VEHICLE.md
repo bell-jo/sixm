@@ -300,7 +300,7 @@
 | A6F550B006AEC831 |  | slots `v` -> `q` |  | title+0x4a8a660 |
 | 75184D8663916D1F |  | slots `v` -> `q` |  | title+0x4a8a6c0 |
 | 355B131B1FAD3E4E | IS_VEHICLE_SEAT_FREE | bool IS_VEHICLE_SEAT_FREE(Vehicle p0, int p1) | db | title+0x4a8a720 |
-| C32047AEEAF9E21B |  | slots `v` -> `q` |  | title+0x4a8a780 |
+| C32047AEEAF9E21B | IS_VEHICLE_SIREN_AUDIO_ON | bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle) | untested | Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog matches the slots. Whether this reports sound independently of the lights needs an in-game check. |
 | 2BD8340A7E0612F6 | IS_VEHICLE_SIREN_ON | bool IS_VEHICLE_SIREN_ON(Vehicle vehicle) | ours | title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran). |
 | 72A056E47F0055EC |  | slots `v` -> `q` |  | title+0x4a8a840 |
 | 14E9193CDDCCA2CF |  | slots `v` -> `q` |  | title+0x4a8a8a0 |
@@ -524,7 +524,7 @@
 | 588ADBCC60B33179 |  | slots `v i` -> `-` |  | title+0x4a934e0 |
 | 3B1668EF6E41AE51 | SET_VEHICLE_HANDBRAKE | void SET_VEHICLE_HANDBRAKE(Vehicle p0, bool p1) | db | title+0x4a93540 |
 | 12C6863A44A5C057 | SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER | void SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(Vehicle p0, bool p1) | db | title+0x4a935a0 |
-| A8F21F3C1960BF50 |  | slots `v i` -> `-` |  | title+0x4a93600 |
+| A8F21F3C1960BF50 | SET_VEHICLE_HAS_MUTED_SIRENS | void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool muted) | untested | Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog matches the slots. The effect of unmuting a vehicle with its lights on needs an in-game check. |
 | F407B85AD006F6F0 |  | slots `v` -> `-` |  | title+0x4a93660 |
 | 5BA55E03DADDAC37 | SET_VEHICLE_HAS_STRONG_AXLES | void SET_VEHICLE_HAS_STRONG_AXLES(Vehicle p0, bool p1) | db | title+0x4a936c0 |
 | FD75FA0D36FC7AA1 | SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS | void SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS(Vehicle p0, bool p1) | db | title+0x4a93720 |
@@ -547,8 +547,8 @@
 | AD1695F626AD9EE8 |  | slots `v i i` -> `-` |  | title+0x4a93d90 |
 | 3A33F4F946FA55EE |  | slots `v i` -> `-` |  | title+0x4a93df0 |
 | 7991D342A806DA20 |  | slots `q i` -> `-` |  | title+0x4a93e50 |
-| E0EF4FFB6A7C23C7 |  | slots `v i` -> `-` |  | title+0x4a93ea0 |
-| EF7185CF3B34C7C6 |  | slots `v i` -> `-` |  | title+0x4a93f00 |
+| E0EF4FFB6A7C23C7 | _SET_VEHICLE_NEEDS_KEYS | void _SET_VEHICLE_NEEDS_KEYS(Vehicle vehicle, bool toggle) | untested | title+0x4a93ea0. Sets bit 13 of the car's key lock flag word. A modern car with it set shows the game's key offer and will not start; the game clears it on a car that has run. The name is a community guess for this hash. Not yet called through SixM's car.unlock_keys and car.lock_keys in the game. |
+| EF7185CF3B34C7C6 | _SET_VEHICLE_NEVER_UNLOCKS | void _SET_VEHICLE_NEVER_UNLOCKS(Vehicle vehicle, bool toggle) | untested | title+0x4a93f00. Sets bit 12 of the car's key lock flag word. With it set the lock holds on a car that has run. The name is a community guess for this hash. Not yet called through SixM's car.unlock_keys and car.lock_keys in the game. |
 | B7820AED37E20D40 |  | slots `v i` -> `-` |  | title+0x4a93f60 |
 | A654094DF6368F51 | SET_VEHICLE_NOT_STEALABLE_AMBIENTLY | void SET_VEHICLE_NOT_STEALABLE_AMBIENTLY(Vehicle p0, bool p1) | db | title+0x4a93fc0 |
 | FE1F80AD8D9CCCDA | SET_VEHICLE_ON_GROUND_PROPERLY | bool SET_VEHICLE_ON_GROUND_PROPERLY(Vehicle p0, bool p1, int p2, bool p3) | db | title+0x4a94020 |
@@ -624,3 +624,4 @@
 | 13271B19192BEE83 |  | slots `v f` -> `-` |  | title+0x4a96ba0 |
 | 2D38D84FA78DE555 |  | slots `v i i` -> `q` |  | title+0x4a96c00 |
 | 2018D503E01EC7B9 |  | slots `v v` -> `-` |  | title+0x4a96c70 |
+| 4ED3FB8C7EAA94AF | _VEHICLE_IS_KEY_LOCKED | bool _VEHICLE_IS_KEY_LOCKED(Vehicle vehicle) | untested | title+0x4a96d60. Whether the car's key lock is on: bit 12 or bit 13 of one flag word (see _SET_VEHICLE_NEEDS_KEYS and _SET_VEHICLE_NEVER_UNLOCKS). The name is a community guess for this hash. Not yet called through SixM's car.key_locked in the game. |

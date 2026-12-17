@@ -501,10 +501,10 @@ fn the_resource_tick_puts_the_tune_on_and_takes_it_off() {
     );
     // Through the tick every resource runs on, not `car_tune::tick` itself:
     // cut the line that calls it and the whole feature is unwired.
-    super::tick(&rig.m, None, in_server());
+    super::tick(&rig.m, None, in_server(), false);
     assert_eq!(given(), vec![(POWER, 1.0), (TOP, 10.0)]);
     crate::car_tune::release("garage");
-    super::tick(&rig.m, None, in_server());
+    super::tick(&rig.m, None, in_server(), false);
     assert_eq!(given(), vec![(POWER, 0.0), (TOP, 0.0)]);
 }
 

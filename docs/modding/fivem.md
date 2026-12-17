@@ -30,7 +30,7 @@ Before you start, some scripts won't work whatever you do:
 | A database (oxmysql, mysql-async) | not possible; small data can go in `SetResourceKvp` |
 | `PerformHttpRequest`, so Discord webhooks | always fails |
 | JavaScript or C# scripts | not run, only Lua |
-| `stream/` (its own cars, clothes, maps) | not loaded |
+| `stream/` (its own cars, clothes, maps) | only texture files (`.ztd`) are sent, and replace the game's own of the same name; the rest are not loaded |
 | `@other/file.lua` in the manifest | not loaded; copy the file in |
 | A `ui_page` on the web | only pages in the resource itself |
 | More than 1,024 threads or timeouts waiting at once in one resource | refused: "too many timers at once"; the thread that hit it ends |
@@ -59,6 +59,7 @@ nothing: use a page or a notice.
 | FiveM | SixM |
 |---|---|
 | `SetEntityCoords(PlayerPedId(), ...)` | `teleport.to(x, y, z)` in the game |
+| `RequestIpl`, `RemoveIpl`, `IsIplActive` | `map.load(name)`, `map.unload(name)`, `map.loaded(name)` in the game |
 | `CreateVehicle` + `TaskWarpPedIntoVehicle` | `spawn_car(player, model)` on the server: it comes in front of them, and everyone sees it |
 | `SetPedIntoVehicle(PlayerPedId(), vehicle, seat)` | `seat.put(car, seat)` in the game: seats are numbered as in FiveM (`-1` the driver), it waits for the car and tries for 20 s |
 | `TaskLeaveVehicle(PlayerPedId(), vehicle, 0)` | `seat.leave()` in the game: your own player, out of the car they sit in, the game's own way |
