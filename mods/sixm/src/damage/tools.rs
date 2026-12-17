@@ -29,8 +29,7 @@ fn own_seat(m: &Mod, v: &View) -> Option<Driver> {
     let bound = objects::object_id_for_vehicle(car);
     if !alive(m, me) || !alive(m, car) || world::seat_occupant(m, car, -1) != Some(Some(me))
         || crate::ride::is_remotely_driven(m, v, car, bound) { return None; }
-    if m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car))?.bool()
-        && !m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(car).bool(false))?.bool() { return None; }
+    if mission_car(m, car)? { return None; }
     let grant = if let Some(key) = bound {
         let o = v.objects.get(&key)?;
         if o.owner != id || o.kind != ObjectKind::Vehicle || o.model != model
@@ -43,6 +42,91 @@ fn own_seat(m: &Mod, v: &View) -> Option<Driver> {
         None
     };
     Some(Driver(me, car, model, grant))
+}
+
+/// A mission's car: one the game's own scripts hold and ours do not.
+fn mission_car(m: &Mod, car: Guid) -> Option<bool> {
+    Some(m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car))?.bool()
+        && !m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(car).bool(false))?.bool())
+}
+
+/// How far from a car's centre a player on foot may stand to repair or turn
+/// it (m): a bonnet is about 2.5 m from the centre of a car.
+const BESIDE_M: f32 = 4.0;
+
+/// How long a player waits between one repair or flip from beside a car and
+/// the next. Each repair makes the game keep a record for good (see
+/// `set_body`), so a script that asks in a loop must not reach it more often.
+const OUTSIDE_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether a repair or flip from beside a car may reach the game at `now`,
+/// given when the last one did.
+fn outside_ready(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= OUTSIDE_WAIT)
+}
+
+thread_local! {
+    /// When this player's last repair or flip from beside a car reached the game.
+    static OUTSIDE_LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn a_repair_from_beside_a_car_waits_five_seconds_for_the_next() {
+    let t = Instant::now();
+    assert!(outside_ready(None, t), "the first one");
+    let at = |s: u64| t + Duration::from_secs(s);
+    assert!(!outside_ready(Some(t), t), "at once");
+    assert!(!outside_ready(Some(t), at(4)), "4 s on");
+    assert!(outside_ready(Some(t), at(5)), "5 s on");
+    assert!(!outside_ready(Some(at(10)), t), "a clock that reads earlier waits, it does not panic");
+}
+
+/// Forgets the last repair or flip from beside a car, for a test.
+#[cfg(test)]
+pub(crate) fn forget_outside_use() {
+    OUTSIDE_LAST.set(None);
+}
+
+const BESIDE_UNAVAILABLE: &str = "Stand beside the car on foot in free roam.";
+
+/// Whether anyone sits in the car: its driver's seat, or for `any_seat` every
+/// seat. A seat count the game does not answer counts as someone there.
+fn occupied(m: &Mod, car: Guid, any_seat: bool) -> bool {
+    if world::seat_occupant(m, car, -1) != Some(None) { return true; }
+    if !any_seat { return false; }
+    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
+        .map(|r| r.int().clamp(0, world::MAX_PASSENGERS));
+    seats.is_none_or(|n| (0..n).any(|seat| world::seat_occupant(m, car, seat) != Some(None)))
+}
+
+/// The shared car `id` when our player may repair (or, for `flip`, turn) it
+/// from beside it: a car our game runs and the server's grant to us has
+/// reached (so every other game follows what we do to it), nobody in its
+/// driver's seat (nobody at all for a flip), and our player alive, on foot,
+/// in free roam, standing still, within [`BESIDE_M`] of its centre.
+fn beside(m: &Mod, v: &View, id: u32, flip: bool) -> Result<Guid, &'static str> {
+    let me = v.id.ok_or("not yours")?;
+    if crate::story::must_switch(m, false) || crate::tp::pending() || crate::combat::dead() {
+        return Err(BESIDE_UNAVAILABLE);
+    }
+    let ped = game::player_ped(m).ok_or(BESIDE_UNAVAILABLE)?;
+    if !alive(m, ped) { return Err(BESIDE_UNAVAILABLE); }
+    if world::vehicle_of(m, ped).is_some() { return Err("Get out of the car first."); }
+    let (car, model) = objects::paint_vehicle(v, id).ok_or("no car")?;
+    let o = v.objects.get(&id).ok_or("no car")?;
+    if !alive(m, car) || v.object_states.get(&id).is_some_and(|(s, _)| wrecked(s))
+        || with(|c| c.get(&car).is_some_and(|c| c.broken & EXPLODED != 0)) { return Err("no car"); }
+    if o.owner != me || o.kind != ObjectKind::Vehicle || o.model != model || !objects::grant_ready(o, car)
+        || world::model_of(m, car) != Some(model) || mission_car(m, car) != Some(false) { return Err("not yours"); }
+    let apart = match (game::coords(m, ped), game::coords(m, car)) {
+        (Some(a), Some(b)) if [a.x, a.y, a.z, b.x, b.y, b.z].iter().all(|c| c.is_finite()) => Some(a.distance(b)),
+        _ => None,
+    };
+    if !apart.is_some_and(|d| d <= BESIDE_M) { return Err("Too far from the car."); }
+    let still = |e: Guid| float(m, n::GET_ENTITY_SPEED, e).is_some_and(|s| (0.0..=0.5).contains(&s));
+    if !still(ped) || !still(car) { return Err("Stop first."); }
+    if occupied(m, car, flip) { return Err("Someone is in the car."); }
+    Ok(car)
 }
 
 pub(crate) struct Pending(Driver, Instant);
@@ -69,7 +153,15 @@ pub(crate) fn tick(m: &Mod, v: &View, action: Option<String>, pending: &mut Opti
 fn run(m: &Mod, v: &View, action: &str) -> Result<Option<Pending>, &'static str> {
     let unavailable = "Stop in the driver's seat of your own car in free roam.";
     let who = driver(m, v).ok_or(unavailable)?;
-    let car = who.1;
+    let started = work(m, v, action, who.1, unavailable, &|| driver(m, v) == Some(who))?;
+    Ok(started.map(|start| Pending(who, start)))
+}
+
+/// A repair or a flip of `car`, which the caller has found ours to change:
+/// `same` asks again, just before the game is called, whether it still is.
+/// A repair answers when it reached the game; a flip answers `None`.
+fn work(m: &Mod, v: &View, action: &str, car: Guid, unavailable: &'static str, same: &dyn Fn() -> bool)
+    -> Result<Option<Instant>, &'static str> {
     let stop = "Stop the car first.";
     let still = || float(m, n::GET_ENTITY_SPEED, car).is_some_and(|s| (0.0..=0.5).contains(&s));
     if !still() { return Err(stop); }
@@ -87,11 +179,11 @@ fn run(m: &Mod, v: &View, action: &str) -> Result<Option<Pending>, &'static str>
         if !world::rotation(m, car).is_some_and(|r| r.y.is_finite() && r.y.abs() > 60.) {
             return Err("The car needs to be on its side or roof.");
         }
-        if driver(m, v) != Some(who) || !still() { return Err(unavailable); }
+        if !same() || !still() { return Err(unavailable); }
         return if world::on_ground(m, car) { Ok(None) } else { Err("Couldn't turn the car upright.") };
     }
     let start = Instant::now();
-    if action != "fix" || driver(m, v) != Some(who) || !still() || !fixed(m, car) {
+    if action != "fix" || !same() || !still() || !fixed(m, car) {
         return Err("Couldn't repair the car.");
     }
     let p = parts(m, car);
@@ -101,19 +193,33 @@ fn run(m: &Mod, v: &View, action: &str) -> Result<Option<Pending>, &'static str>
         c.parts = Some((start, p));
         (c.broken, c.body, c.wanted, c.whole) = (p, read, None, None);
     });
-    Ok(Some(Pending(who, start)))
+    Ok(Some(start))
 }
 
-/// What `car.repair()` and `car.flip()` answer a script: true, or false and
-/// why. The same rules as the car-tools resource's own calls (`run`), which
-/// stays as it is; nothing is held afterwards, so there is nothing to give
-/// back when the resource stops or fails to start.
-pub(crate) fn act(m: &Mod, v: Option<&View>, action: &str) -> Result<(), &'static str> {
+/// What `car.repair(car?)` and `car.flip(car?)` answer a script: true, or
+/// false and why. With no `car`, the rules of the car-tools resource's own
+/// calls (`run`), which stays as it is; with a shared car's id, the rules of
+/// [`beside`] and one call to the game per [`OUTSIDE_WAIT`]. Nothing is held
+/// afterwards, so there is nothing to give back when the resource stops or
+/// fails to start.
+pub(crate) fn act(m: &Mod, v: Option<&View>, action: &str, car: Option<u32>) -> Result<(), &'static str> {
     let v = v.ok_or("Not connected to a server.")?;
     // Each repair makes the game keep a record for good (see `set_body`), and
     // car-tools has the server's wait between them; a script has none. So a
     // repair only reaches the game for a car that is damaged: a script that
     // asks every frame changes nothing after the first.
+    if let Some(id) = car {
+        let flip = action == "flip";
+        let car = beside(m, v, id, flip)?;
+        if action == "fix" && reading(m, car).is_some_and(|(body, parts)| undamaged(body, parts)) {
+            return Err("The car is not damaged.");
+        }
+        let now = Instant::now();
+        if !outside_ready(OUTSIDE_LAST.get(), now) { return Err("Wait a moment."); }
+        work(m, v, action, car, BESIDE_UNAVAILABLE, &|| beside(m, v, id, flip) == Ok(car))?;
+        OUTSIDE_LAST.set(Some(now));
+        return Ok(());
+    }
     if action == "fix" && health(m).is_some_and(|(body, parts)| undamaged(body, parts)) {
         return Err("The car is not damaged.");
     }
@@ -285,7 +391,16 @@ fn only_a_damaged_car_is_repaired() {
 /// reads it (0 to 1) and the broken windows (bit 0 up) and doors (bit 8 up)
 /// as `damage::parts` counts them. Nil when not in a car, or it is wrecked.
 pub(crate) fn health(m: &Mod) -> Option<(f32, u32)> {
-    let car = world::vehicle_of(m, game::player_ped(m)?)?;
+    reading(m, world::vehicle_of(m, game::player_ped(m)?)?)
+}
+
+/// The same for the shared car `id` bound here, whoever runs it and wherever
+/// our player is. Read only.
+pub(crate) fn health_of(m: &Mod, v: Option<&View>, id: u32) -> Option<(f32, u32)> {
+    reading(m, objects::paint_vehicle(v?, id)?.0)
+}
+
+fn reading(m: &Mod, car: Guid) -> Option<(f32, u32)> {
     if !alive(m, car) { return None; }
     Some((body(m, car).filter(|b| b.is_finite())?, parts(m, car)))
 }
