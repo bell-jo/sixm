@@ -3089,6 +3089,17 @@ pub mod player {
     /// title+0x4506C90 -> 0x3B6E490. Ceiling on ambient people density (title+0x6D31B58, 0..1, kept until
     /// set again). Checked live 2026-12-12 (0.5 then 1.0).
     pub const _SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER: u64 = 0x370cefe995818886;
+    /// `Any PLAYER_ID()`
+    ///
+    /// The local player's handle; its low 32 bits are the player index that SET_DISPATCH_COPS_FOR_PLAYER
+    /// takes. Seen working in a live game 2026-12-17.
+    pub const PLAYER_ID: u64 = 0xbe0f39bfdf49c015;
+    /// `void SET_DISPATCH_COPS_FOR_PLAYER(int player, bool toggle)`
+    ///
+    /// Whether the game sends police cars for this player. With false held together with
+    /// SET_POLICE_IGNORE_PLAYER on a server without wanted levels, the police stopped reacting and sent no
+    /// cars, lights or sirens; each call alone was not tried. Seen working in a live game 2026-12-17.
+    pub const SET_DISPATCH_COPS_FOR_PLAYER: u64 = 0x7042b9ccad69c9ec;
 }
 
 /// The `POPULATION` namespace.
@@ -5396,6 +5407,7 @@ pub use entity::PIN_CLOSEST_MAP_ENTITY;
 pub use interior::PIN_INTERIOR_IN_MEMORY;
 pub use entity::PLACE_ENTITY_ON_GROUND_PROPERLY;
 pub use object::PLACE_OBJECT_ON_GROUND_PROPERLY;
+pub use player::PLAYER_ID;
 pub use player::PLAYER_PED_ID;
 pub use audio::PLAY_AMBIENT_SPEECH_FROM_POSITION_NATIVE;
 pub use task::PLAY_ENTITY_SCRIPTED_ANIM;
@@ -5529,6 +5541,7 @@ pub use vehicle::SET_DISABLE_SUPERDUMMY;
 pub use vehicle::SET_DISABLE_VEHICLE_ENGINE_FIRES;
 pub use vehicle::SET_DISABLE_VEHICLE_PETROL_TANK_DAMAGE;
 pub use vehicle::SET_DISABLE_VEHICLE_PETROL_TANK_FIRES;
+pub use player::SET_DISPATCH_COPS_FOR_PLAYER;
 pub use vehicle::SET_DONT_ALLOW_PLAYER_TO_ENTER_VEHICLE_IF_LOCKED_FOR_PLAYER;
 pub use vehicle::SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF;
 pub use ped::SET_DRIVER_ABILITY;
@@ -7888,6 +7901,8 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("PLAYER", "_SPECIAL_ABILITY_SET_ACTIVATE", 0xd4ea5753445ebff9),
     ("PLAYER", "_SPECIAL_ABILITY_SET_DISABLED", 0x10fe878a519c8447),
     ("PLAYER", "_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER", 0x370cefe995818886),
+    ("PLAYER", "PLAYER_ID", 0xbe0f39bfdf49c015),
+    ("PLAYER", "SET_DISPATCH_COPS_FOR_PLAYER", 0x7042b9ccad69c9ec),
     ("POPULATION", "DISABLE_AMBIENT_ROAD_POPULATION", 0x577da37a39233d5c),
     ("POPULATION", "ENABLE_AMBIENT_ROAD_POPULATION", 0x1add715e436f420b),
     ("POPULATION", "GET_NUM_MODELS_IN_POPULATION_SET", 0x2f1b8a9b5e1ce8e1),

@@ -14,6 +14,8 @@ use crate::modeswitch;
 const STORY000: u32 = 0x5B5E_EFFE;
 const LOADERS: [u32; 3] = [0x8A6A_62BF, 0x074C_5C69, 0x77ED_AB43];
 const MISSION: u32 = 0x71BD_9CF7;
+/// What the game gives for the local player: the index is its low 32 bits.
+const PLAYER_HANDLE: u64 = 0x2_83B5_4910;
 
 #[derive(Default)]
 struct Title {
@@ -28,6 +30,8 @@ struct Title {
     max_wanted: i32,
     stars: i32,
     police_ignore: bool,
+    /// The game's police cars are off, for this player index.
+    dispatch_off: Option<i32>,
     wanted_disabled: bool,
     cleared_wanted: Vec<Vec<u64>>,
     world_applied: bool,
@@ -52,6 +56,8 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             n::_REQUEST_STORY_RESUME => t.resumes += 1,
             n::GET_PLAYER_WANTED_LEVEL => out[0] = t.stars as u64,
             n::SET_POLICE_IGNORE_PLAYER => t.police_ignore = args[2] != 0,
+            n::PLAYER_ID => out[0] = PLAYER_HANDLE,
+            n::SET_DISPATCH_COPS_FOR_PLAYER => t.dispatch_off = (args[1] == 0).then_some(args[0] as i32),
             n::_SET_DISABLE_PLAYER_WANTED_LEVEL => t.wanted_disabled = args[2] != 0,
             n::CLEAR_PLAYER_WANTED_LEVEL => {
                 t.cleared_wanted.push(args.to_vec());
@@ -361,4 +367,100 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     ALONE.store(false, Ordering::Relaxed);
     read_again();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A fresh mod and title for a test of the police, with the game's own cap at 3.
+fn police_title() -> Mod {
+    TITLE.with_borrow_mut(|t| *t = Title::default());
+    TITLE.with_borrow_mut(|t| t.max_wanted = 3);
+    // In Free Roam, as a respawn's pursuit reset needs.
+    OWN.store(FREE, Ordering::Relaxed);
+    Mod::new(&API, "sixm").unwrap()
+}
+
+/// Leaves what the police tests held and the mode they set.
+fn police_done(m: &Mod) {
+    crate::combat::disconnected(m);
+    OWN.store(0, Ordering::Relaxed);
+}
+
+fn on_a_wanted_server() -> larp_net::View {
+    let mut view = larp_net::View::default();
+    view.mod_bits = larp_net::world::SHARED_WANTED;
+    view
+}
+
+#[test]
+fn a_no_wanted_server_holds_police_ignore() {
+    let _mode = MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let m = police_title();
+    // `wanted = false`: no stars, and the police neither react nor drive up.
+    crate::combat::apply_world(&m, &larp_net::View::default());
+    TITLE.with_borrow(|t| {
+        assert_eq!(t.max_wanted, 0);
+        assert!(t.police_ignore, "the police still react to a crime in sight");
+        assert_eq!(t.dispatch_off, Some(PLAYER_HANDLE as u32 as i32), "the police cars still come");
+    });
+    police_done(&m);
+}
+
+#[test]
+fn a_respawn_keeps_the_ignore_on_a_no_wanted_server() {
+    let _mode = MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let m = police_title();
+    let view = larp_net::View::default();
+    crate::combat::apply_world(&m, &view);
+    let player = larp_mod_api::game::player_ped(&m).unwrap();
+    let mut sharing = crate::wanted::Sharing::new();
+    TITLE.with_borrow_mut(|t| t.stars = 3);
+    sharing.respawned(&m, player, &view);
+    TITLE.with_borrow(|t| assert!(t.wanted_disabled, "the respawn's pursuit reset did not run"));
+    sharing.maintain(&m, Instant::now() + Duration::from_secs(2));
+    TITLE.with_borrow(|t| {
+        assert!(!t.wanted_disabled, "the respawn's own override was left on");
+        assert!(t.police_ignore, "a respawn opened a gap for the police");
+        assert_eq!(t.max_wanted, 0);
+    });
+    police_done(&m);
+}
+
+#[test]
+fn leave_and_story_give_the_ignore_back() {
+    let _mode = MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let m = police_title();
+    // Leaving the server.
+    crate::combat::apply_world(&m, &larp_net::View::default());
+    crate::combat::disconnected(&m);
+    TITLE.with_borrow(|t| {
+        assert!(!t.police_ignore && t.dispatch_off.is_none(), "the police stayed off after leaving");
+        assert_eq!(t.max_wanted, 3);
+    });
+    // Police becoming allowed again (the same step the story takes).
+    crate::combat::apply_world(&m, &larp_net::View::default());
+    TITLE.with_borrow(|t| assert!(t.police_ignore));
+    crate::combat::apply_world(&m, &on_a_wanted_server());
+    TITLE.with_borrow(|t| {
+        assert!(!t.police_ignore && t.dispatch_off.is_none());
+        assert_eq!(t.max_wanted, 3);
+    });
+    // Nothing is given back twice: a later call changes nothing.
+    TITLE.with_borrow_mut(|t| t.police_ignore = true);
+    crate::combat::apply_world(&m, &on_a_wanted_server());
+    TITLE.with_borrow(|t| assert!(t.police_ignore, "ignore set by someone else was cleared"));
+    police_done(&m);
+}
+
+#[test]
+fn a_wanted_server_never_sets_it() {
+    let _mode = MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let m = police_title();
+    let view = on_a_wanted_server();
+    for _ in 0..3 {
+        crate::combat::apply_world(&m, &view);
+    }
+    TITLE.with_borrow(|t| {
+        assert!(!t.police_ignore && t.dispatch_off.is_none());
+        assert_eq!(t.max_wanted, 3);
+    });
+    police_done(&m);
 }

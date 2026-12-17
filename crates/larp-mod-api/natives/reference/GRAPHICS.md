@@ -2,7 +2,6 @@
 
 | hash | name | signature | status | notes |
 |---|---|---|---|---|
-| BE0F39BFDF49C015 |  | slots `-` -> `q` |  | title+0x22d3120 |
 | 4566E7F729CA9638 |  | slots `i` -> `q` |  | title+0x29cc170 |
 | 967A55034874451C |  | slots `i i` -> `-` |  | title+0x29cc1d0 |
 | 584E70EE794A16F5 |  | slots `q i i` -> `q` |  | title+0x29cc220 |

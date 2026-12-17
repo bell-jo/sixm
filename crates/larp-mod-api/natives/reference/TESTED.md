@@ -111,6 +111,8 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | native | what we saw |
 |---|---|
 | `bool IS_PLAYER_FREE_AIMING(bool p0)` | Live 2026-12-08: works: true while the aim trigger is held. |
+| `Any PLAYER_ID()` | The local player's handle; its low 32 bits are the player index that SET_DISPATCH_COPS_FOR_PLAYER takes. Seen working in a live game 2026-12-17. |
+| `void SET_DISPATCH_COPS_FOR_PLAYER(int player, bool toggle)` | Whether the game sends police cars for this player. With false held together with SET_POLICE_IGNORE_PLAYER on a server without wanted levels, the police stopped reacting and sent no cars, lights or sirens; each call alone was not tried. |
 | `void _SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER(float cap)` | Ceiling on ambient people density (title+0x6D31B58, 0..1, kept until set again). Checked live 2026-12-12 (0.5 then 1.0). |
 
 ## STREAMING

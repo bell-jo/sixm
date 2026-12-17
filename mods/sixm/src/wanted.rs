@@ -64,7 +64,11 @@ impl PursuitReset {
 
     fn restore(self, m: &Mod) {
         script::player::set_disable_player_wanted_level(m, self.player, 0);
-        script::law::set_police_ignore_player(m, self.player, false);
+        // Where the police aren't allowed they stay told to leave us alone:
+        // giving that back here would open a gap until the next refresh.
+        if !crate::combat::police_ignored() {
+            script::law::set_police_ignore_player(m, self.player, false);
+        }
         if let Some(cap) = self.cap
             && script::player::get_max_wanted_level(m).is_none_or(|current| current == 0)
         {

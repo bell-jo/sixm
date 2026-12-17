@@ -140,6 +140,9 @@ struct Combat {
     /// aren't allowed ([`police_allowed`]); put back when they are again,
     /// in the story and on disconnect.
     wanted_before: Option<i32>,
+    /// Whether the game's police are also told to leave us alone
+    /// ([`hold_police_off`]), as long as `wanted_before` is held.
+    police_ignored: bool,
     health_trace: HealthTrace,
     /// The resources that asked to keep us down (`health.hold`).
     holds: Holds,
@@ -173,6 +176,7 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     swings_missed: 0,
     ai_damage_off_at: None,
     wanted_before: None,
+    police_ignored: false,
     health_trace: HealthTrace { previous: None, last_logged: None },
     holds: Holds(Vec::new()),
     revived: None,
@@ -238,12 +242,48 @@ pub(crate) fn police_allowed(mod_bits: u32, racing: bool) -> bool {
     mod_bits & larp_net::world::SHARED_WANTED != 0 && !racing
 }
 
-/// Puts back the game's max wanted level, if we had set it to 0.
+/// Puts back the game's max wanted level, if we had set it to 0, and lets
+/// its police see us again, if we had told them not to.
 fn restore_wanted(m: &Mod) {
-    let prior = combat().wanted_before.take();
+    let (prior, ignored) = {
+        let mut c = combat();
+        (c.wanted_before.take(), std::mem::take(&mut c.police_ignored))
+    };
     if let Some(level) = prior {
         script::player::set_max_wanted_level(m, level);
     }
+    if ignored {
+        if let Some(ped) = larp_mod_api::game::player_ped(m) {
+            script::law::set_police_ignore_player(m, ped, false);
+        }
+        if let Some(index) = player_index(m) {
+            script::player::set_dispatch_cops_for_player(m, index, true);
+        }
+    }
+}
+
+/// Whether the police are being told to leave us alone (they aren't
+/// allowed; see [`hold_police_off`]).
+pub(crate) fn police_ignored() -> bool {
+    combat().police_ignored
+}
+
+/// The index the game's dispatch calls take for the local player: the low
+/// 32 bits of its handle.
+fn player_index(m: &Mod) -> Option<i32> {
+    script::player::player_id(m).map(|id| id as u32 as i32)
+}
+
+/// A max wanted level of 0 only stops the stars: the game's police still
+/// draw on, and drive to, a player who commits a crime in sight. While the
+/// police aren't allowed, also tell them to leave us alone and to send no
+/// cars. Skipped while there is no ped to tell them about (a loading screen);
+/// the next refresh tries again.
+fn hold_police_off(m: &Mod) {
+    let (Some(ped), Some(index)) = (larp_mod_api::game::player_ped(m), player_index(m)) else { return };
+    script::law::set_police_ignore_player(m, ped, true);
+    script::player::set_dispatch_cops_for_player(m, index, false);
+    combat().police_ignored = true;
 }
 
 /// Holds the game's max wanted level at 0 while the police aren't allowed
@@ -260,10 +300,11 @@ fn police(m: &Mod, allowed: bool, refresh: bool) {
         // ([`crate::wanted`]): the game's own cap is then the usual 5.
         let before = script::player::get_max_wanted_level(m).filter(|n| *n > 0).unwrap_or(5);
         combat().wanted_before = Some(before);
-    } else if !refresh {
+    } else if !refresh && combat().police_ignored {
         return;
     }
     script::player::set_max_wanted_level(m, 0);
+    hold_police_off(m);
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 | hash | name | signature | status | notes |
 |---|---|---|---|---|
+| BE0F39BFDF49C015 | PLAYER_ID | Any PLAYER_ID() | ours | The local player's handle; its low 32 bits are the player index that SET_DISPATCH_COPS_FOR_PLAYER takes. Seen working in a live game 2026-12-17. |
 | C4007492FEC69C85 | GET_DISCOVERABLE_NAME_HASH_AND_TYPE_FOR_ENTITY | int GET_DISCOVERABLE_NAME_HASH_AND_TYPE_FOR_ENTITY(Entity p0, Any p1) | db | title+0x3c09590 |
 | DC3E99DC717BEE65 | _GET_CONSTRUCTED_DISCOVERED_CHARACTER_NAME | int _GET_CONSTRUCTED_DISCOVERED_CHARACTER_NAME(Any p0, int p1, int p2) | db | title+0x3c095f0 |
 | DA2DD28D9463378A |  | slots `q` -> `q` |  | title+0x3c09650 |
@@ -52,7 +53,7 @@
 | 4095C5D4D9C37B64 |  | slots `i f` -> `-` |  | title+0x3e90330 |
 | C728BBA9810D5D01 |  | slots `i i i i` -> `-` |  | title+0x3e90380 |
 | C564DBE7301F124C |  | slots `i i q` -> `q` |  | title+0x3e903e0 |
-| 7042B9CCAD69C9EC |  | slots `i i` -> `-` |  | title+0x3e90440 |
+| 7042B9CCAD69C9EC | SET_DISPATCH_COPS_FOR_PLAYER | void SET_DISPATCH_COPS_FOR_PLAYER(int player, bool toggle) | ours | Whether the game sends police cars for this player. With false held together with SET_POLICE_IGNORE_PLAYER on a server without wanted levels, the police stopped reacting and sent no cars, lights or sirens; each call alone was not tried. Seen working in a live game 2026-12-17. |
 | 76DA47ADCB9CF589 | SET_EVERYONE_IGNORE_PLAYER | void SET_EVERYONE_IGNORE_PLAYER(Entity p0, int p1) | db | title+0x3e90490 |
 | FC2FB742A0E6A6F3 |  | slots `b i` -> `-` |  | title+0x3e90510 |
 | 8A9EF83DB9739893 |  | slots `q q i` -> `-` |  | title+0x3e90560 |

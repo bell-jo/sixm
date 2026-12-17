@@ -5381,6 +5381,14 @@ pub mod player {
     pub fn set_max_ambient_ped_density_multiplier(m: &Mod, cap: f32) -> Option<()> {
         m.call(crate::natives::player::_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER, &Args::new().float(cap)).map(|_| ())
     }
+    /// `Any PLAYER_ID()`
+    pub fn player_id(m: &Mod) -> Option<u64> {
+        m.call(crate::natives::player::PLAYER_ID, &Args::new()).map(|r| r.0[0])
+    }
+    /// `void SET_DISPATCH_COPS_FOR_PLAYER(int player, bool toggle)`
+    pub fn set_dispatch_cops_for_player(m: &Mod, player: i32, toggle: bool) -> Option<()> {
+        m.call(crate::natives::player::SET_DISPATCH_COPS_FOR_PLAYER, &Args::new().int(player).bool(toggle)).map(|_| ())
+    }
 }
 
 /// The `POPULATION` namespace.
