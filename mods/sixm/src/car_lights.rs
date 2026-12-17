@@ -36,6 +36,9 @@ pub const MIN_GAP_MS: f64 = 100.0;
 const DRIVING_TTL: Duration = Duration::from_millis(100);
 /// The same for a read of the car's lights (`car.lights()`).
 const READ_TTL: Duration = Duration::from_millis(200);
+/// Short cache for `car.horn()` so per-frame script reads stay cheap without
+/// missing brief taps inside the game's 250 ms horn window.
+const HORN_TTL: Duration = Duration::from_millis(50);
 
 /// What `car.lights(opts)` asks for. A part left out is not the resource's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,6 +140,8 @@ trait Car {
     fn release_indicators(&self, veh: Guid);
     fn siren(&self, veh: Guid, level: u8);
     fn engine(&self, veh: Guid, on: bool);
+    /// Whether it runs, as the game says now.
+    fn engine_runs(&self, veh: Guid) -> bool;
     fn allow_engine_start(&self, veh: Guid);
     /// What the lights read now: low beam, then the indicators. None where
     /// the game cannot say yet.
@@ -173,6 +178,9 @@ impl Car for Live<'_> {
     }
     fn engine(&self, veh: Guid, on: bool) {
         crate::world::set_engine(self.0, veh, on);
+    }
+    fn engine_runs(&self, veh: Guid) -> bool {
+        crate::world::engine_running(self.0, veh)
     }
     fn allow_engine_start(&self, veh: Guid) {
         crate::world::allow_engine_start(self.0, veh);
@@ -223,6 +231,8 @@ struct Drive {
     siren_held: Option<u8>,
     engine: Option<bool>,
     engine_off: bool,
+    /// When an engine held off was last written or looked at.
+    engine_seen_ms: f64,
 }
 
 impl Drive {
@@ -253,7 +263,7 @@ impl Drive {
         self.high_beams(car, veh, want.lights.high_beams, now_ms);
         self.indicators(car, veh, want.lights.indicators, now_ms);
         self.siren(car, veh, want.lights.siren, now_ms);
-        self.engine(car, veh, want.engine);
+        self.engine(car, veh, want.engine, now_ms);
         if want.none() && !self.holding() {
             *self = Self::default();
             return Step::Idle;
@@ -370,12 +380,21 @@ impl Drive {
         self.siren = SirenApply::default();
     }
 
-    fn engine(&mut self, car: &impl Car, veh: Guid, want: Option<bool>) {
+    fn engine(&mut self, car: &impl Car, veh: Guid, want: Option<bool>, now_ms: f64) {
         match want {
             Some(on) if self.engine != Some(on) => {
                 car.engine(veh, on);
                 self.engine = Some(on);
                 self.engine_off = !on;
+                self.engine_seen_ms = now_ms;
+            }
+            // The game starts it all the same for a driver who had only just sat down
+            // when it was switched off: they drove on with it held off.
+            Some(false) if now_ms - self.engine_seen_ms >= STATUS_HOLD_CHECK_MS => {
+                self.engine_seen_ms = now_ms;
+                if car.engine_runs(veh) {
+                    car.engine(veh, false);
+                }
             }
             Some(_) => {}
             None => {
@@ -413,6 +432,8 @@ struct State {
     seen: Option<(Instant, Option<Seat>)>,
     /// The last read of `car.lights()`.
     read: Option<(Instant, Option<Reading>)>,
+    /// The last read of `car.horn()` for a given driver ped.
+    horn: Option<(Instant, Guid, bool)>,
     epoch: Option<Instant>,
 }
 
@@ -543,7 +564,9 @@ pub(crate) fn drive_for_test(driving: bool) {
         ped: Guid { low: 100, high: 1 },
         veh: Guid { low: 7, high: 1 },
     };
-    state().seen = Some((Instant::now(), driving.then_some(seat)));
+    let mut s = state();
+    s.seen = Some((Instant::now(), driving.then_some(seat)));
+    s.horn = None;
 }
 
 /// Whether `owner` holds anything now.
@@ -584,6 +607,38 @@ pub fn read(m: &Mod) -> Option<Reading> {
         driving_now(m, &mut s, now).map(|seat| crate::vehicle_lights::read_own(m, seat.veh));
     s.read = Some((now, reading));
     reading
+}
+
+fn read_horn_cached(
+    cache: &mut Option<(Instant, Guid, bool)>,
+    now: Instant,
+    seat: Option<Seat>,
+    probe: impl FnOnce(Guid) -> bool,
+) -> bool {
+    let Some(seat) = seat else {
+        *cache = None;
+        return false;
+    };
+    if let Some((at, ped, on)) = *cache
+        && ped == seat.ped
+        && now.saturating_duration_since(at) < HORN_TTL
+    {
+        return on;
+    }
+    let on = probe(seat.ped);
+    *cache = Some((now, seat.ped, on));
+    on
+}
+
+/// `car.horn()`: true while our player is at the wheel of a vehicle and
+/// pressing the horn (keyboard or controller), false otherwise.
+pub fn horn(m: &Mod) -> bool {
+    let now = Instant::now();
+    let mut s = state();
+    let seat = driving_now(m, &mut s, now);
+    read_horn_cached(&mut s.horn, now, seat, |ped| {
+        crate::vehicle_lights::read_ped_pressing_horn(m, ped)
+    })
 }
 
 /// Every frame. Free when nothing is held.
@@ -629,6 +684,7 @@ mod tests {
         high: RefCell<Option<bool>>,
         indicators: RefCell<Option<IndicatorMode>>,
         level: RefCell<u8>,
+        runs: RefCell<bool>,
         /// The game ignores the siren (the lightbar has not loaded).
         deaf: RefCell<bool>,
     }
@@ -690,7 +746,9 @@ mod tests {
             self.log
                 .borrow_mut()
                 .push(format!("engine {} {on}", veh.low));
+            *self.runs.borrow_mut() = on;
         }
+        fn engine_runs(&self, _: Guid) -> bool { *self.runs.borrow() }
         fn allow_engine_start(&self, veh: Guid) {
             self.log
                 .borrow_mut()
@@ -867,6 +925,30 @@ mod tests {
     }
 
     #[test]
+    fn an_engine_held_off_goes_off_again_when_the_game_started_it() {
+        let car = Fake::default();
+        let mut d = Drive::default();
+        let want = Wanted { engine: Some(false), ..Wanted::default() };
+        d.step(&car, Some(seat(A)), want, 0.0);
+        car.clear();
+        // Getting in ends after that, with the engine started.
+        *car.runs.borrow_mut() = true;
+        d.step(&car, Some(seat(A)), want, 100.0);
+        assert!(car.said().is_empty(), "looked at four times a second, not each frame");
+        for t in [250.0, 300.0, 500.0, 750.0] {
+            d.step(&car, Some(seat(A)), want, t);
+        }
+        assert_eq!(car.said(), ["engine 1 false"]);
+        // One held on is the driver's to stall or wreck.
+        let on = Wanted { engine: Some(true), ..Wanted::default() };
+        d.step(&car, Some(seat(A)), on, 1000.0);
+        car.clear();
+        *car.runs.borrow_mut() = false;
+        d.step(&car, Some(seat(A)), on, 2000.0);
+        assert!(car.said().is_empty());
+    }
+
+    #[test]
     fn an_engine_switched_off_is_written_once_and_can_be_started_again() {
         let car = Fake::default();
         let mut d = Drive::default();
@@ -1011,5 +1093,63 @@ mod tests {
         }
         assert_eq!(holds.wanted().lights, want);
         assert_eq!(holds.wanted().engine, Some(false));
+    }
+
+    #[test]
+    fn car_horn_caches_within_ttl_and_clears_when_not_driving() {
+        let mut cache = None;
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        // Not driving: never probes, always false.
+        assert!(!read_horn_cached(&mut cache, t0, None, |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 0);
+
+        // Driving: probes once, then reuses cached value within HORN_TTL.
+        let s1 = seat(1);
+        assert!(read_horn_cached(&mut cache, t0, Some(s1), |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+        assert!(read_horn_cached(
+            &mut cache,
+            t0 + Duration::from_millis(20),
+            Some(s1),
+            |_| {
+                calls += 1;
+                false
+            }
+        ));
+        assert_eq!(calls, 1, "reuses cached horn within HORN_TTL");
+
+        // After HORN_TTL, probes again and picks up release.
+        assert!(!read_horn_cached(&mut cache, t0 + HORN_TTL, Some(s1), |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 2);
+
+        // Switching character ped invalidates the cache immediately.
+        let s2 = Seat {
+            ped: g(200),
+            veh: g(1),
+        };
+        assert!(read_horn_cached(&mut cache, t0 + HORN_TTL, Some(s2), |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 3);
+
+        // Stepping out clears cache and returns false immediately.
+        assert!(!read_horn_cached(&mut cache, t0 + HORN_TTL, None, |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 3);
+        assert!(cache.is_none());
     }
 }
