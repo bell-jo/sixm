@@ -105,11 +105,11 @@ struct Args {
     bind: String,
     #[arg(long, default_value_t = 64)]
     max_players: usize,
-    /// Let in only games on this server's own SixM build; a game on another
+    /// Let in only games on this server's own FasterMP build; a game on another
     /// build changes to it by itself. On unless --min-build is given.
     #[arg(long)]
     same_build: Option<bool>,
-    /// Oldest SixM build welcome without a warning (0 disables the build check).
+    /// Oldest FasterMP build welcome without a warning (0 disables the build check).
     #[arg(long, default_value_t = larp_net::BUILD)]
     min_build: u32,
     /// What to do when the build is older or not reported.
@@ -385,6 +385,7 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
         Ok(Some(c)) => {
             if let Err(e) = c.rules(file) { problems.push(e); }
             if let Err(e) = c.admin_tag() { problems.push(e); }
+            if let Err(e) = c.convars() { problems.push(e); }
             config::apply(args, given, c);
         }
         Ok(None) => problems.push("missing server settings".into()),
@@ -457,7 +458,7 @@ fn main() {
     };
     let config_path = std::path::PathBuf::from(&args.config);
     if args.version {
-        println!("SixM server: build {}, protocol {}, commit {}",
+        println!("FasterMP server: build {}, protocol {}, commit {}",
             larp_net::BUILD, larp_net::proto::VERSION, env!("SIXM_SERVER_COMMIT"));
         return;
     }
@@ -485,6 +486,7 @@ fn main() {
     restart::remember();
     let mut rules = HostRules::default();
     let mut admin_tag = config::AdminTag::default();
+    let mut convars = config::Convars::default();
     let mut console = larp_net::proto::ConsoleAccess::default();
     if args.command.is_none() {
         // The first start, opened by hand: ask, and write the settings.
@@ -504,6 +506,10 @@ fn main() {
                 };
                 admin_tag = match c.admin_tag() {
                     Ok(t) => t,
+                    Err(e) => return stop(e),
+                };
+                convars = match c.convars() {
+                    Ok(v) => v,
                     Err(e) => return stop(e),
                 };
                 console = c.console();
@@ -632,7 +638,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat.unwrap_or_default().into()), character_names, rules, fluxer, console) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, convars, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat.unwrap_or_default().into()), character_names, rules, fluxer, console) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -1231,7 +1237,7 @@ fn serve(
     (site, mut to): (String, ToList),
     (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
-    (resource_dir, admins, admin_tag, online): (std::path::PathBuf, Admins, config::AdminTag, bool),
+    (resource_dir, admins, admin_tag, convars, online): (std::path::PathBuf, Admins, config::AdminTag, config::Convars, bool),
     rates: (u32, u32),
     own_peds: bool,
     held: bool,
@@ -1278,7 +1284,7 @@ fn serve(
         restart::started();
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
         if builds.same {
-            println!("{} builds: same_build=true: only SixM build {} gets in, a game on another build changes to it by itself", stamp(), larp_net::BUILD);
+            println!("{} builds: same_build=true: only FasterMP build {} gets in, a game on another build changes to it by itself", stamp(), larp_net::BUILD);
         } else {
             println!("{} builds: same_build=false min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         }
@@ -1302,7 +1308,7 @@ fn serve(
             &server,
             resource_dir.clone(),
             admins.keys.clone(),
-            admin_tag.clone(),
+            (admin_tag.clone(), convars),
             online,
             |line| println!("{} {line}", stamp()),
         );

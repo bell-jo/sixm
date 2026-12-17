@@ -16,7 +16,7 @@ open_port = true
 # The UDP port it listens on.
 bind = "0.0.0.0:30120"
 max_players = 32
-# Everyone plays on this server's own SixM build: a game on another build,
+# Everyone plays on this server's own FasterMP build: a game on another build,
 # newer or older, changes to this one by itself and joins again. false, or
 # choosing a min_build below, lets other builds in.
 # same_build = true
@@ -97,7 +97,7 @@ trust = []         # other signers' keys (hex) whose passes are taken, besides t
 # (the keys in admins.txt) or "off". The server refuses closed share/drop itself.
 cars = "all"     # car, share, directcars, drop
 people = "all"   # spawn, clone, walker, find, walk, stop, obey, health, del
-moves = "all"    # SixM's own tp, spawnpoint
+moves = "all"    # FasterMP's own tp, spawnpoint
 code = "all"     # eval, execute, nui press
 tests = "all"    # loopback, fakelook, marker, notice
 
@@ -111,13 +111,27 @@ color = "red"      # red, orange, yellow, green, blue, purple, pink, white, grey
 brackets = true    # false: Admin instead of [Admin]
 bold = false
 
+[convars]
+# Settings your FiveM-style resources read on the server with GetConvar,
+# GetConvarInt, GetConvarFloat and GetConvarBool. A value is text, a number or
+# true/false. These never leave the server: a player's game gets the script's
+# default for them. Passwords, keys and database addresses belong here.
+# mysql_connection_string = "mysql://user:password@localhost/db"
+# sv_webhook = "https://example.invalid/hook"
+
+[convars_players]
+# Settings a player's game may read too. Every one is sent to every player and
+# a player can read it, so put nothing private here. A name starting with sv_
+# is refused here, and so is a name that is also in [convars].
+# shop_name = "Corner Store"
+
 [list]
 # How it looks on the server list and under F8.
 name = "my sixm server"
 description = ""
 tags = []          # e.g. ["eu", "chill"]
-# A picture for the list instead of the initials (kept by the list, not
-# drawn by the site or F8 yet): a square PNG in this
+# A picture for F8 instead of the initials (the list site doesn't
+# draw it yet): a square PNG in this
 # folder, 128x128 recommended, at most 256x256 and 16 KiB
 # (docs/hosting/server-toml.md, "Server icon").
 # icon = "icon.png"

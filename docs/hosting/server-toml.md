@@ -4,7 +4,7 @@
 
 Edit the file in the working folder, then restart. A matching command-line flag wins.
 Use `--config other.toml` to select a different file; it must exist. Unknown keys
-stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]` and `[admin_tag]`.
+stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]`, `[admin_tag]`, `[convars]` and `[convars_players]`.
 
 Defaults below mean **key omitted**. The [template](../../apps/sixm-server/server.toml)
 written by `sixm-server init` makes three important choices: home, **32** players
@@ -63,7 +63,7 @@ and an explicitly configured optional resource still works.
 The `ambient`, `traffic`, `people` and `wanted` settings work as usual.
 
 Clients that support this mode must join in Free Roam. Free Roam ends the
-story's scripts after startup. On the supported title build SixM also hides
+story's scripts after startup. On the supported title build FasterMP also hides
 the game's map icon records and their blips while connected. This mode also
 blocks the stock shop interaction script. The map keeps
 its Map tab and hides Jason & Lucia, Brief and Progress. BuckMe and cash are
@@ -73,7 +73,7 @@ and stamina is unlimited by default. Resources can set their own stamina drain.
 
 Loaded registered doors default to unlocked where the title exposes its door
 physics. An empty-world server resource can set a per-door lock with
-`SixM.SetDoorLocked`. Higher game script overrides still take priority.
+`SixM.SetDoorLocked` or a synced open ratio with `SixM.SetDoorOpen`. Higher game script overrides still take priority.
 Place [sixm-ipl](../../resources/sixm-ipl/README.md) in your server's resources
 to choose which IPLs to remove.
 
@@ -108,7 +108,7 @@ hide_map_tabs = false
 | `block_shops` | Blocks the stock shop interaction script. |
 | `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own and that setting does nothing. |
 | `disable_focus` | Turns off focus (the player's special ability) and hides its HUD bar. |
-| `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` change. |
+| `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` or `SixM.SetDoorOpen` change. |
 
 Games from before these parts treat every part as on. The server log's
 world line names the parts that are off.
@@ -131,7 +131,7 @@ UTF-16 units.
 | `list.site` | string | built-in public list | List site URL for a listed start; blank uses the built-in list. | `"https://example.com"` |
 | `list.name` | string | `"a sixm server"` | Nonempty listing title, cut to 48. | `"example.com"` |
 | `list.description` | string | `""` | Optional text, cut to 300. | `"Free roam"` |
-| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials. Nothing draws it yet: see [Server icon](#server-icon). Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
+| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials in the F8 browser. Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
 | `list.tags` | string array | `[]` | Commas split tags too. The list lowercases and keeps up to eight nonempty tags of up to 20 each. Allow room for automatic mode and first-join tags. | `["casual", "au"]` |
 | `list.public` | string | unset; list uses heartbeat source | External host with optional port. Host: 1–253 ASCII letters, digits, dots, hyphens or colons. Listed port 1–65535; omitted or 0 uses listening port. Blank means unset. | `"example.com:30120"` |
 | `list.story` | boolean | false | true/false: separate listings and counts for free roam and story (zone 1). This changes the listing, not the chat resource's zone logic. | `true` |
@@ -141,10 +141,11 @@ UTF-16 units.
 `list.icon` gives the server a picture, to show on the list and in the F8
 browser in place of the tile with its initials.
 
-**Not shown yet.** For now the server sends the icon and the list keeps and
-serves it (`/api/icon`), but neither the list site nor the F8 browser draws
-it: players still see the initials. Setting it now does no harm, and the
-icon appears once they do.
+**Where it shows.** The F8 browser draws it on the server's tile, in the
+list, Popular and Recently played. It shows the initials first and swaps the
+icon in once the game has fetched it from the list (once a session, in the
+background). The list site doesn't draw it yet: there the server keeps its
+initials.
 
 **Make it 128×128 pixels.** The F8 browser's server tiles are at most 44 pixels
 wide, in a square with rounded corners (32 pixels in the list rows). 128
@@ -172,7 +173,8 @@ The server sends only the icon's hash with its heartbeat. When the list hasn't g
 picture yet, it asks, and the server sends it once (`icon: sent to the list`
 in the log). Change the file and restart to change the icon. Maintainers can
 hide an icon on the public list, in which case the server shows its initials
-again. Older lists and games show the initials and ignore the setting.
+again. Older lists and games show the initials and ignore the setting, and so
+does the Classic F8 browser.
 
 `--list` alone overrides file visibility with everyone. An explicit `--who`
 other than everyone turns listing off. A file setting for `list.site` isn't
@@ -216,6 +218,40 @@ starting the new server, or have each admin type `/tag off`.
 | `admin_tag.brackets` | boolean | true | true: `[Admin]`. false: `Admin`. An admin's `/tag brackets on` or `off` changes it for every admin and is kept over this; `/tag brackets default` goes back to it. | `false` |
 | `admin_tag.bold` | boolean | false | true: the tag is bold (the plain text overlay, without the browser helper, shows the colour only). | `true` |
 
+## Settings for scripts (convars)
+
+Two optional tables hold the settings your FiveM-style resources read with
+`GetConvar`, `GetConvarInt`, `GetConvarFloat` and `GetConvarBool` (see the
+[reference](../modding/reference.md)), so a setting needs no code edit. Each
+key is a name and each value is text, a number or true/false, kept as text.
+The tables are read at start: change them, then restart. In either table a name
+that is empty, over 64 characters or has anything but letters, digits and
+`_ . : -`, a value over 1 KiB, or more than 256 keys stops startup.
+
+- `[convars]` is for **your server's scripts only**. Nothing in it is ever sent
+  to a player's game, whatever its name: a script running in a player's game
+  that asks for one of these names gets its own default. Put a database
+  password, a webhook address or a key here, such as `mysql_connection_string`.
+  Settings copied over from a FiveM `server.cfg` by name belong here.
+- `[convars_players]` is for settings a player's game may read as well. **Every
+  player's game is sent all of them** with each FiveM-style resource's files,
+  whether or not that resource reads them, and a player can read what their
+  game was sent. Put nothing private here. A name starting with `sv_` (any case)
+  stops startup here, and so does a name that is in both tables: the message
+  names the setting, never its value.
+
+The server's scripts read both tables.
+
+**When you upgrade:** without either table every `GetConvar` call gives the
+script's own default, as before, and nothing else changes. A resource that
+only runs here (its `resource.toml` and `.luau` scripts, not an `fxmanifest.lua`
+one) has no `GetConvar`.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `convars` | table | empty | Names to text, number or true/false values, as above. Read by the server's scripts only; never sent to a player's game. | `mysql_connection_string = "mysql://user:password@localhost/db"` |
+| `convars_players` | table | empty | Names to text, number or true/false values, as above. Read by the server's scripts and sent to every player's game. A name starting with `sv_`, or one also in `convars`, stops startup. | `shop_name = "Corner Store"` |
+
 ## The console's tools
 
 The optional `[console]` table: who may use each family of the F9 console's
@@ -235,7 +271,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 | --- | --- | --- | --- | --- |
 | `console.cars` | string | `"all"` | `car`, `share`, `directcars`, `drop`. The server refuses `share` and `drop` itself. | `"admin"` |
 | `console.people` | string | `"all"` | `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`. | `"admin"` |
-| `console.moves` | string | `"all"` | SixM's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
+| `console.moves` | string | `"all"` | FasterMP's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
 | `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
 | `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
 
@@ -245,7 +281,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 `"Welcome, {name}! Join our Discord."`. Only the new player reads it, in the
 chat, each time they join. `{name}` becomes their name. It needs the stock chat.
 
-To block more names than SixM already does, make a file `names.txt` beside the
+To block more names than FasterMP already does, make a file `names.txt` beside the
 settings file with one word per line (letters and digits, what follows a `#` is
 ignored), then set `name_filter = true`. A name with one of these words is
 refused, and the player can choose another.
