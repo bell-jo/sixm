@@ -1307,16 +1307,18 @@ pub fn tick(m: &Mod) {
                 crate::npcs::set_traffic(on);
                 m.log(&format!("npcs: traffic sharing {}", if on { "on" } else { "off" }));
             }
-            // The server says whether the player is on a radio channel: only then does the Radio key do anything.
+            // The server says whether the player is on a radio channel, for each Radio key: only then
+            // does that key do anything. A server from before the second key sends one boolean.
             if let Event::Script { name, args } = &e
                 && name == "sixm:voice:radio"
             {
-                crate::voice::set_radio_armed(
-                    args.first().and_then(|v| v.as_bool()).unwrap_or(false),
-                );
+                let (first, second) = crate::voice::armed_by(args);
+                crate::voice::set_radio_armed(first);
+                crate::voice::set_radio2_armed(second);
             }
             if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::server_radio::reset();
             }
             // The server's own radio station: its name, or null when it went off the air.
