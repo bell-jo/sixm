@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'release-out')
 TARGET = os.path.join(os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target'), 'release')
 NOTES = os.path.join(ROOT, '.github', 'release-notes.md')
-REPO = os.environ.get('GITHUB_REPOSITORY', 'traidy2222/sixm')
+REPO = os.environ.get('GITHUB_REPOSITORY', 'traidy2222/FasterMP')
 FILES = ['sixm.dll', 'sixm_host.dll', 'sixm-server.exe', 'sixm-mod-p11.zip', 'sixm-server-p11.zip',
          'sixm-voice-resource.zip', 'SixM-Windows-Launcher.zip', 'update.json', 'update.sig']
 # What the host is built from: unchanged since the release that first shipped it means that release's file is reused.
@@ -144,7 +144,11 @@ def check(tag, build):
     sums_path = os.path.join(OUT, 'SHA256SUMS.txt')
     sums = dict(reversed(line.split(' *')) for line in open(sums_path, encoding='ascii').read().splitlines() if ' *' in line) \
         if os.path.exists(sums_path) else {}
-    ok('the checksum list is right', sums == {f: sha(b) for f, b in data.items()})
+    # The PS5 bridge is in the list too when this release has one.
+    want = {f: sha(b) for f, b in data.items()}
+    if os.path.exists(elf):
+        want['sixm-bridge-ps5.elf'] = sha(open(elf, 'rb').read())
+    ok('the checksum list is right', sums == want, ', '.join(sorted(set(sums) ^ set(want))) or 'a hash differs')
     if bad:
         fail(f'NOT READY: {len(bad)} wrong')
     print(f'PASS: ready to publish as {tag}')

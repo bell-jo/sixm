@@ -34,7 +34,7 @@ const RULES: [&str; 3] = [
 
 pub fn basic_rules() -> String {
     format!(
-        "SixM basic rules; also follow your server's rules.\n{}",
+        "FasterMP basic rules; also follow your server's rules.\n{}",
         RULES.join("\n")
     )
 }
@@ -146,7 +146,8 @@ struct Setup {
     note: Option<&'static str>,
 }
 
-const PINK: Tone = Tone::Rgb(255, 105, 180);
+/// FasterMP's lime (`--lime` in `directory/night.css`).
+const LIME: Tone = Tone::Rgb(192, 250, 84);
 const STORY: Tone = Tone::Rgb(190, 140, 255);
 
 #[derive(Default)]
@@ -648,7 +649,10 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                 "voice-save"=>crate::voice::save_settings(m,&data).map(|()|json!({"ok":true})),
                 "binding-set"=>crate::keys::set_one(m,&data),
                 "bindings-save"=>crate::keys::save_model(m,&data).map(|()|json!({"ok":true})),
-                "close"|"back"=>Ok(json!({"ok":true})),
+                "wheel-listen"=>crate::keys::wheel_listen(data["id"].as_str().unwrap_or_default()).map(|()|json!({"ok":true})),
+                "wheel-heard"=>crate::keys::wheel_heard(m).unwrap_or_else(||Ok(json!({"ok":true,"waiting":true}))),
+                "wheel-stop"=>{crate::keys::wheel_stop();Ok(json!({"ok":true}))},
+                "close"|"back"=>{crate::keys::wheel_stop();Ok(json!({"ok":true}))},
                 _=>Err("Not available in SixM controls.".into()),
             };
             crate::nui::reply(crate::directory::OWNER,token,result);
@@ -746,14 +750,17 @@ fn opening_directory(m: &Mod) {
         return hide(m);
     }
     let mut panel = Panel::new(43);
-    panel.row(Band::Title, [(1, "SIXM  /  ONLINE".into(), Tone::Heading)]);
+    panel.row(
+        Band::Title,
+        [(1, "FASTERMP  /  ONLINE".into(), Tone::Heading)],
+    );
     panel.text(
         if with(|s| s.setup.is_some()) {
             "Getting your first-join screen ready..."
         } else {
             "Opening the server browser..."
         },
-        PINK,
+        LIME,
     );
     panel.text("Esc / B  Close", Tone::Dim);
     if m.show_panel(Surface::Menu, &panel) {
@@ -961,7 +968,7 @@ pub fn tick(m: &Mod) {
             crate::directory::Visible::Waiting => opening_directory(m),
             crate::directory::Visible::Released => set_open(m,false),
             crate::directory::Visible::Failed(_) => {
-                crate::ui::notify(&m, "SixM settings needs the browser. Use voice or bind in F9 as a fallback.",5000);
+                crate::ui::notify(&m, "FasterMP settings needs the browser. Use voice or bind in F9 as a fallback.",5000);
                 set_open(m,false);
             }
         }
@@ -1179,6 +1186,12 @@ fn settings_tick(m: &Mod) {
     let name = net::name(m);
     let update_note = crate::update::said();
     let pads = keys::pad_choices();
+    if let Some(heard) = keys::wheel_heard(m) {
+        with(|s| s.settings_note = Some(match heard {
+            Ok(answer) => (answer["note"].as_str().unwrap_or("Saved.").to_owned(), true),
+            Err(why) => (why, false),
+        }));
+    }
     let note = with(|s| s.settings_note.clone());
     let tab_buttons = match (
         keys::pad_name(m, keys::Action::PageUp),
@@ -1202,6 +1215,7 @@ fn settings_tick(m: &Mod) {
             || m.key_down(vk::SPACE),
         tab_buttons: &tab_buttons,
         keys_first: with(|s| s.settings_controls),
+        wheel_waiting: keys::wheel_waiting(),
         voice: Voice {
             now: crate::voice::preferences(),
             defaults: crate::voice::Preferences::default(),
@@ -1228,6 +1242,14 @@ fn settings_tick(m: &Mod) {
         let said = match action {
             Action::Set { id, pad, value } => keys::set(m, id, pad, value).map_err(|e| e.to_string()),
             Action::Reset => keys::reset(m).map(|()| "Every key and button is back to its default.".to_owned()),
+            Action::WheelListen(id) => keys::wheel_listen(id)
+                .map(|()| "Press a button or a hat, or push a stick, on the wheel or joystick.".to_owned()),
+            Action::WheelStop => {
+                keys::wheel_stop();
+                Ok("The wheel input stays as it was.".to_owned())
+            }
+            Action::WheelClear(id) => keys::set_one(m, &serde_json::json!({"id": id, "field": "wheel", "value": 0}))
+                .map(|answer| answer["note"].as_str().unwrap_or("Saved.").to_owned()),
             Action::Voice(p) => crate::voice::set_preferences(m, p).map(|()| {
                 if p.enabled { "Voice chat settings saved." } else { "Voice chat is off: you won't hear or be heard." }.to_owned()
             }),
@@ -1305,6 +1327,7 @@ fn settings_tick(m: &Mod) {
             }
             Action::Back => {
                 crate::ui::stop_choosing();
+                keys::wheel_stop();
                 with(|s| {
                     s.rebinds = false;
                     s.settings_note = None;
@@ -1469,7 +1492,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
             }
             Action::FluxerCommunity => {
                 let note = match crate::fluxer::open_browser(crate::fluxer::COMMUNITY) {
-                    Ok(()) => ("Opened SixM's Fluxer in your web browser.", Tone::Good),
+                    Ok(()) => ("Opened FasterMP's Fluxer in your web browser.", Tone::Good),
                     Err(_) => ("Could not open your web browser.", Tone::RED),
                 };
                 with(|s| s.note = Some((note.0.into(), note.1)));
@@ -1586,12 +1609,12 @@ fn setup_tick(m: &Mod) {
     let mut p = Panel::new(COLUMNS);
     p.row(
         Band::Title,
-        [(1, "SIXM   /   MULTIPLAYER".into(), Tone::Heading)],
+        [(1, "FASTERMP   /   MULTIPLAYER".into(), Tone::Heading)],
     );
     p.row(
         Band::Meter {
             fill: 1.0,
-            colour: (255, 105, 180),
+            colour: (192, 250, 84),
             thick: 3,
         },
         [],
@@ -1603,10 +1626,10 @@ fn setup_tick(m: &Mod) {
             if entry.is_some() {
                 "CHOOSE A NAME"
             } else {
-                "WELCOME TO SIXM"
+                "WELCOME TO FASTERMP"
             }
             .into(),
-            PINK,
+            LIME,
         )],
     );
     if let Some(entry) = &entry {
@@ -1615,7 +1638,7 @@ fn setup_tick(m: &Mod) {
         p.text("Online or Story Mode. Start with a name.", Tone::Text);
     }
     p.rule();
-    p.row(Band::Plain, [(1, "01   CHARACTER NAME".into(), PINK)]);
+    p.row(Band::Plain, [(1, "01   CHARACTER NAME".into(), LIME)]);
     let field = format!("{}|{}", &input[..cursor], &input[cursor..]);
     p.row(
         Band::Selected,
@@ -1627,13 +1650,13 @@ fn setup_tick(m: &Mod) {
         p.text(note, Tone::Warn);
     }
     p.rule();
-    p.row(Band::Plain, [(1, "02   BASIC RULES".into(), PINK)]);
+    p.row(Band::Plain, [(1, "02   BASIC RULES".into(), LIME)]);
     for r in RULES {
         p.text(r, Tone::Text);
     }
     p.text("Also follow any rules your server posts.", Tone::Dim);
     p.rule();
-    p.row(Band::Plain, [(1, "03   CHAT QUICK GUIDE".into(), PINK)]);
+    p.row(Band::Plain, [(1, "03   CHAT QUICK GUIDE".into(), LIME)]);
     p.text("T opens chat. /help lists available commands.", Tone::Text);
     p.text("/me <action>    /l <nearby message>", Tone::Text);
     p.text("/w <name or #id> <message>    /r <reply>", Tone::Text);
@@ -1686,14 +1709,14 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
     p.row(
         Band::Title,
         [
-            (1, "SIXM  SERVER BROWSER".into(), Tone::Heading),
-            (COLUMNS - 1 - count.len() as u16, count, PINK),
+            (1, "FASTERMP  SERVER BROWSER".into(), Tone::Heading),
+            (COLUMNS - 1 - count.len() as u16, count, LIME),
         ],
     );
     p.row(
         Band::Meter {
             fill: 1.0,
-            colour: (255, 105, 180),
+            colour: (192, 250, 84),
             thick: 3,
         },
         [],
@@ -1717,7 +1740,7 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
         let tone = if old {
             Tone::Dim
         } else if here {
-            PINK
+            LIME
         } else {
             Tone::Heading
         };
