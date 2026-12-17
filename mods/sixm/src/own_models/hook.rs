@@ -22,8 +22,16 @@ use std::time::{Duration, Instant};
 pub(super) trait Find: Send + Sync {
     /// Whether any block of `len` bytes is replaced: asked for every buffer.
     fn wants(&self, len: usize) -> bool;
-    /// Ours for this stock block, of the same length.
-    fn find(&self, stock: &[u8]) -> Option<&[u8]>;
+    /// Ours for this stock block, of the same length. `writable`: the hook can write the block's
+    /// memory. Not writable, a block of ours is [`Found::Refused`] and nothing is kept for it: a
+    /// corner half refused leaves its triangle half stock too.
+    fn find(&self, stock: &[u8], writable: bool) -> Found<'_>;
+}
+
+pub(super) enum Found<'a> {
+    No,
+    Refused,
+    Write(&'a [u8]),
 }
 
 /// Is shown every buffer, on the same terms.
@@ -50,6 +58,10 @@ const MOST: usize = 256 << 20;
 /// In the hook's page: how many are in [`look`] now, and its address.
 const INSIDE: usize = 0;
 const LOOK: usize = 0x40;
+/// Written into the hook's page once it went in whole (table registered, guard in): a hook found
+/// in without it (after a reload, say) is never used.
+const COMPLETE: usize = 0x80;
+const COMPLETE_MARK: u64 = 0x636F_6D70_6C65_7465;
 
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 /// What [`look`] works with. Only changed while nobody is in it.
@@ -73,6 +85,9 @@ unsafe extern "system" {
     fn GetModuleHandleA(name: *const u8) -> usize;
     fn VirtualAlloc(at: *const core::ffi::c_void, len: usize, kind: u32, protect: u32) -> *mut u8;
     fn RtlAddFunctionTable(table: usize, count: u32, base: usize) -> u8;
+    fn RtlDeleteFunctionTable(table: usize) -> u8;
+    fn VirtualFree(at: *mut u8, len: usize, kind: u32) -> i32;
+    fn VirtualQuery(at: *const u8, info: *mut Region, len: usize) -> usize;
 }
 
 /// The jump at `at` to `to`, and the eleven bytes between functions behind it.
@@ -124,6 +139,44 @@ fn stub(page: usize, to: usize) -> Vec<u8> {
     s
 }
 
+/// What `VirtualQuery` says of a region.
+#[repr(C)]
+#[derive(Default)]
+struct Region {
+    base: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+
+/// Whether all `len` bytes at `at` are the title's own heap memory that may be written: committed,
+/// private, writable, no guard page. Never code, an image or a mapping.
+fn writable(at: usize, len: usize) -> bool {
+    const COMMIT: u32 = 0x1000;
+    const PRIVATE: u32 = 0x20000;
+    const WRITE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    const GUARD_OR_NONE: u32 = 0x100 | 0x01;
+    let Some(end) = at.checked_add(len) else { return false };
+    let mut here = at;
+    while here < end {
+        let mut r = Region::default();
+        // SAFETY: VirtualQuery reads no memory at `here`.
+        if unsafe { VirtualQuery(here as *const u8, &mut r, size_of::<Region>()) } == 0 {
+            return false;
+        }
+        if r.state != COMMIT || r.kind != PRIVATE || r.protect & WRITE == 0 || r.protect & GUARD_OR_NONE != 0 {
+            return false;
+        }
+        let Some(next) = r.base.checked_add(r.region_size).filter(|&n| n > here) else { return false };
+        here = next;
+    }
+    true
+}
+
 /// Where the jump at `at` leads, if it is one of ours.
 fn leads(at: usize) -> Option<usize> {
     let mut head = [0; 14];
@@ -146,7 +199,7 @@ fn ours(at: usize, to: usize) -> Option<usize> {
 /// Puts the hook in at `at`, or finds the one that is in: its page.
 fn hook(at: usize, to: usize) -> Result<usize, String> {
     if let Some(page) = ours(at, to) {
-        return Ok(page);
+        return if complete(page) { Ok(page) } else { Err("the hook is in but not complete (an earlier try)".into()) };
     }
     let stock = site(at, to);
     let mut now = [0; 16];
@@ -159,27 +212,54 @@ fn hook(at: usize, to: usize) -> Result<usize, String> {
         return Err("no memory".into());
     }
     let code = stub(page, to);
+    let table = code.len() - FRAME.len() - 12;
+    // The unwind table is registered before the jump to the stub is written: the first call that
+    // goes through always has it. Refused while another thread is just ending or stands there:
+    // then a little later, each try with fresh memory that is freed if nothing was published.
+    let mut registered = false;
+    let mut ready = |start: usize, publish: bool| -> bool {
+        // SAFETY: the entry inside the stub's own memory, made by `stub`, which stays while the
+        // table is registered.
+        unsafe {
+            if publish {
+                registered = RtlAddFunctionTable(start + table, 1, start) != 0;
+                registered
+            } else {
+                RtlDeleteFunctionTable(start + table);
+                registered = false;
+                true
+            }
+        }
+    };
     let mut put = String::new();
-    // Refused while another thread is just ending or stands there: then a
-    // little later.
     for _ in 0..10 {
-        put = crate::crashfix::install("own models", at, &stock, stock.len(), &code);
-        if !put.starts_with("peer ") {
+        put = crate::crashfix::install_with("own models", at, &stock, stock.len(), &code, &mut ready);
+        if !put.starts_with("peer ") && !put.ends_with("nothing published") {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    // If it can't be told, the page is kept: the hook may be in. It calls
-    // nothing of ours before `give`.
-    if ours(at, to) != Some(page) {
-        return Err(format!("cannot verify the hook ({put})"));
+    let published = ours(at, to) == Some(page);
+    if !published {
+        if leads(at).is_none() {
+            // Nothing reaches the page: it goes.
+            // SAFETY: our page, never published.
+            unsafe { VirtualFree(page as *mut u8, 0, 0x8000) };
+        }
+        return Err(format!("the hook is not in ({put})"));
     }
-    let start = leads(at).unwrap_or_default();
-    // SAFETY: the entry inside the hook's own memory, made by `stub`.
-    if unsafe { RtlAddFunctionTable(start + code.len() - FRAME.len() - 12, 1, start) } == 0 {
-        return Err("Windows does not take the hook's frame".into());
+    if !registered || put != "the guard is in" {
+        // In, but not as it must be: it stays passive (`give` is never called), fail closed.
+        return Err(format!("the hook is in but not complete ({put})"));
     }
+    // SAFETY: the hook's page, ours and writable, which stays for the process.
+    unsafe { &*((page + COMPLETE) as *const AtomicU64) }.store(COMPLETE_MARK, Ordering::SeqCst);
     Ok(page)
+}
+
+fn complete(page: usize) -> bool {
+    // SAFETY: the hook's page, readable by `ours`.
+    unsafe { &*((page + COMPLETE) as *const AtomicU64) }.load(Ordering::SeqCst) == COMPLETE_MARK
 }
 
 fn give(page: usize, on: bool) {
@@ -316,22 +396,33 @@ fn one(buffer: usize, init: usize) {
         ABSENT.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    // Readable is not writable: a read-only or foreign destination would fault where nothing
+    // catches it. Asked before the finder, so what it keeps is only for blocks written.
+    let can_write = find.is_some() && writable(memory, len);
     let to = {
         // SAFETY: the buffer's memory, all of it there by the look above.
         let stock = unsafe { std::slice::from_raw_parts(memory as *const u8, len) };
         if let Some(see) = &work.see {
             see.saw(stock);
         }
-        find.and_then(|f| f.find(stock))
+        find.map_or(Found::No, |f| f.find(stock, can_write))
     };
-    let Some(to) = to else { return };
+    let to = match to {
+        Found::No => return,
+        Found::Refused => {
+            MATCHED.fetch_add(1, Ordering::Relaxed);
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Found::Write(to) => to,
+    };
     MATCHED.fetch_add(1, Ordering::Relaxed);
-    if to.len() != len {
+    if to.len() != len || !can_write {
         REFUSED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    // SAFETY: as above, and no other thread has the buffer yet: its resource
-    // is made after this, from here.
+    // SAFETY: committed, private, writable memory of the title (checked just above), and no
+    // other thread has the buffer yet: its resource is made after this, from here.
     unsafe { std::ptr::copy_nonoverlapping(to.as_ptr(), memory as *mut u8, len) };
     REPLACED.fetch_add(1, Ordering::Relaxed);
 }
@@ -339,6 +430,26 @@ fn one(buffer: usize, init: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_writable_private_memory_is_written() {
+        let mut heap = vec![0u8; 3 * 4096];
+        assert!(writable(heap.as_mut_ptr() as usize, heap.len()));
+        // SAFETY: a page of our own, read-only.
+        let ro = unsafe { VirtualAlloc(std::ptr::null(), 4096, 0x3000, 0x02) } as usize;
+        assert!(ro != 0 && !writable(ro, 16));
+        // SAFETY: reserved, not committed.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 4096, 0x2000, 0x04) } as usize;
+        assert!(reserved != 0 && !writable(reserved, 16));
+        // Code of the image: never.
+        assert!(!writable(writable as usize, 16));
+        assert!(!writable(usize::MAX - 4, 16));
+        // SAFETY: both ours, from above.
+        unsafe {
+            VirtualFree(ro as *mut u8, 0, 0x8000);
+            VirtualFree(reserved as *mut u8, 0, 0x8000);
+        }
+    }
 
     /// The title's buffer and what comes with it, as far as they are read.
     #[repr(C)]
@@ -358,8 +469,12 @@ mod tests {
         fn wants(&self, len: usize) -> bool {
             len == self.from.len()
         }
-        fn find(&self, stock: &[u8]) -> Option<&[u8]> {
-            (stock == self.from).then_some(&self.to[..])
+        fn find(&self, stock: &[u8], writable: bool) -> Found<'_> {
+            match (stock == self.from, writable) {
+                (false, _) => Found::No,
+                (true, false) => Found::Refused,
+                (true, true) => Found::Write(&self.to[..]),
+            }
         }
     }
     struct Sizes(AtomicUsize);

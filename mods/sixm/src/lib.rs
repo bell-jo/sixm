@@ -141,7 +141,7 @@ mod voice {
     pub fn stop() {}
     pub fn tick(_: &larp_mod_api::Mod, _: Option<&larp_net::Client>) {}
     pub fn command(_: &larp_mod_api::Mod, _: Option<&str>, _: Option<&str>) -> Result<String, String> {
-        Err("SixM voice currently needs Windows.".into())
+        Err("FasterMP voice currently needs Windows.".into())
     }
 }
 mod stats;
@@ -355,6 +355,8 @@ fn main(m: Mod, provider: *const ()) {
     crashfix::apply(&m);
     live_pause::start(&m);
     m.on_unload(live_pause::stop);
+    // The F8 icon fetch runs in sixm code: it ends before the DLL goes.
+    m.on_unload(directory::stop_icons);
     crash_cam::start(&m);
     m.on_unload(crash_cam::stop);
     slow_time::start(&m);
@@ -851,7 +853,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             _ => Err("discord on|off".into()),
         },
         "bind" => keys::command(m, w.next(), w.next()),
-        "rebinds" | "settings" => {menu::open_rebinds(m,line.split_whitespace().next()==Some("rebinds"));Ok("SixM settings opened.".into())},
+        "rebinds" | "settings" => {menu::open_rebinds(m,line.split_whitespace().next()==Some("rebinds"));Ok("FasterMP settings opened.".into())},
         "ride" => ride::get_in(m),
         "report" => net::report_now(m),
         "fakelook" => {
