@@ -26,6 +26,9 @@ struct Game {
     body: f32,
     broken_windows: Vec<u64>,
     broken_doors: Vec<u64>,
+    /// When set, a repair mends the body, the doors and every window but
+    /// these, which the model does not have. Unset, a repair mends nothing.
+    mends_but: Option<Vec<u64>>,
     /// The natives that change the car.
     changes: Vec<u64>,
     /// The car the player is in, and who sits in its driver's seat.
@@ -53,6 +56,7 @@ impl Default for Game {
             body: 0.0,
             broken_windows: vec![],
             broken_doors: vec![],
+            mends_but: None,
             changes: vec![],
             car: [20, 2],
             driver: ME,
@@ -113,7 +117,13 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             // SAFETY: the caller passes a place for one whole number.
             n::GET_MAX_AMMO => unsafe { *(args[2] as *mut i32) = g.ammo.2 },
             n::SET_PED_AMMO_BY_TYPE => g.ammo.1 = g.ammo.1.max((args[3] as u32 as i32).min(g.ammo.2)),
-            n::SET_VEHICLE_FIXED => g.changes.push(hash),
+            n::SET_VEHICLE_FIXED => {
+                g.changes.push(hash);
+                if let Some(lacks) = g.mends_but.clone() {
+                    g.broken_windows.retain(|w| lacks.contains(w));
+                    (g.broken_doors, g.body) = (vec![], 1.0);
+                }
+            }
             n::SET_VEHICLE_ON_GROUND_PROPERLY => {
                 g.changes.push(hash);
                 out[0] = 1;
@@ -613,6 +623,51 @@ fn a_player_on_foot_repairs_and_turns_a_car_their_game_runs_from_beside_it() {
     GAME.with_borrow_mut(|g| g.roll = 180.0);
     assert_eq!(call(&vm, FLIP_BY), (true, None));
     assert_eq!(changes(), [n::SET_VEHICLE_ON_GROUND_PROPERLY]);
+    crate::objects::unbind_for_test(9021);
+}
+
+#[test]
+fn a_car_without_two_windows_is_repaired_once_and_then_reads_as_whole() {
+    let _roam = Roam::new("beside-lacks", Some("free"));
+    let (vm, shared, _m) = script("garage");
+    beside_set_up(&shared, 1);
+    let car = Guid { low: 9021, high: 2 };
+    crate::damage::tools::forget_unrepairable(car);
+    // A whole body whose windows 4 and 5 read broken at once, and still do
+    // after the game's repair (the model has none): windows 4 and 5.
+    GAME.with_borrow_mut(|g| (g.body, g.broken_windows, g.mends_but) = (1.0, vec![4, 5], Some(vec![4, 5])));
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "nothing yet says they are not damage");
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // Now they are the car's own: it reads as whole, however often asked.
+    crate::damage::tools::forget_outside_use();
+    for _ in 0..3 {
+        assert_eq!(call(&vm, REPAIR_BY), (false, Some("The car is not damaged.".into())));
+    }
+    assert!(changes().is_empty(), "a whole car was repaired");
+    // A window it does have, or a door, broken on top of those is damage.
+    GAME.with_borrow_mut(|g| g.broken_windows = vec![1, 4, 5]);
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "a window 1 broken");
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // The game mended window 1 and no more: back to whole.
+    assert_eq!(GAME.with_borrow(|g| g.broken_windows.clone()), [4, 5]);
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (false, Some("The car is not damaged.".into())));
+    GAME.with_borrow_mut(|g| g.broken_doors = vec![2]);
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "a door");
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // A repair that left the body dented learns nothing: the windows may be
+    // damage the game has not mended yet.
+    GAME.with_borrow_mut(|g| (g.body, g.broken_doors, g.mends_but) = (0.5, vec![], None));
+    crate::damage::tools::forget_unrepairable(car);
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (true, None));
+    changes();
+    GAME.with_borrow_mut(|g| (g.body, g.broken_windows) = (1.0, vec![4]));
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "window 4 was not learned as the car's own");
+    changes();
+    crate::damage::tools::forget_unrepairable(car);
     crate::objects::unbind_for_test(9021);
 }
 

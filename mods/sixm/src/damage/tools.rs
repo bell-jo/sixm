@@ -87,6 +87,12 @@ pub(crate) fn forget_outside_use() {
     OUTSIDE_LAST.set(None);
 }
 
+/// Forgets the windows `car` read broken after a repair, for a test.
+#[cfg(test)]
+pub(crate) fn forget_unrepairable(car: Guid) {
+    with(|c| c.entry(car).or_default().unrepairable = 0);
+}
+
 const BESIDE_UNAVAILABLE: &str = "Stand beside the car on foot in free roam.";
 
 /// Whether anyone sits in the car: its driver's seat, or for `any_seat` every
@@ -190,6 +196,9 @@ fn work(m: &Mod, v: &View, action: &str, car: Guid, unavailable: &'static str, s
     let read = body(m, car);
     with(|cars| {
         let c = cars.entry(car).or_default();
+        // A window still broken on a whole body after the game's own repair
+        // is one this car does not have: a fresh car of some models reads two.
+        c.unrepairable = if read.is_some_and(|b| b >= WHOLE_BODY) { p & WINDOW_BITS } else { 0 };
         c.parts = Some((start, p));
         (c.broken, c.body, c.wanted, c.whole) = (p, read, None, None);
     });
@@ -211,7 +220,7 @@ pub(crate) fn act(m: &Mod, v: Option<&View>, action: &str, car: Option<u32>) -> 
     if let Some(id) = car {
         let flip = action == "flip";
         let car = beside(m, v, id, flip)?;
-        if action == "fix" && reading(m, car).is_some_and(|(body, parts)| undamaged(body, parts)) {
+        if action == "fix" && nothing_to_repair(m, car) {
             return Err("The car is not damaged.");
         }
         let now = Instant::now();
@@ -220,7 +229,8 @@ pub(crate) fn act(m: &Mod, v: Option<&View>, action: &str, car: Option<u32>) -> 
         OUTSIDE_LAST.set(Some(now));
         return Ok(());
     }
-    if action == "fix" && health(m).is_some_and(|(body, parts)| undamaged(body, parts)) {
+    let own = game::player_ped(m).and_then(|ped| world::vehicle_of(m, ped));
+    if action == "fix" && own.is_some_and(|car| nothing_to_repair(m, car)) {
         return Err("The car is not damaged.");
     }
     // A repair is not confirmed after a moment as it is for car-tools: the
@@ -374,9 +384,23 @@ fn fit_takes_items_and_pairs_written_as_car_looks_writes_them() {
     assert_eq!(fit_items(&vec![v(&["1"]); MAX_FIT_ITEMS]).map(|i| i.len()), Ok(MAX_FIT_ITEMS));
 }
 
+/// Body health from which the game reads a body as whole.
+const WHOLE_BODY: f32 = 0.999;
+/// The window bits of a car's parts.
+const WINDOW_BITS: u32 = (1 << WINDOWS) - 1;
+
 /// Full body health and no broken window or door: nothing to repair.
 fn undamaged(body: f32, parts: u32) -> bool {
-    body >= 0.999 && parts == 0
+    body >= WHOLE_BODY && parts == 0
+}
+
+/// Whether `car` has nothing to repair: [`undamaged`], leaving out the windows
+/// it read broken after our last repair of it, which the repair cannot mend.
+/// Until a repair has been made the car has none, so one call reaches the game
+/// for a car that has such windows, and no more.
+fn nothing_to_repair(m: &Mod, car: Guid) -> bool {
+    let lacks = with(|c| c.get(&car).map_or(0, |c| c.unrepairable));
+    reading(m, car).is_some_and(|(body, parts)| undamaged(body, parts & !lacks))
 }
 
 #[test]
@@ -385,6 +409,7 @@ fn only_a_damaged_car_is_repaired() {
     assert!(!undamaged(0.98, 0), "a dented body");
     assert!(!undamaged(1.0, 1), "a broken window");
     assert!(!undamaged(1.0, 1 << 8), "a broken door");
+    assert_eq!(WINDOW_BITS, 0xff);
 }
 
 /// The car the player is in, as the script reads it: body health as the game
