@@ -171,6 +171,7 @@ mod god;
 mod heat;
 mod ped_flags;
 mod ped_hide;
+mod player_hide;
 mod ragdoll;
 mod script_map;
 mod tp;
