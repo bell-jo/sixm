@@ -4504,6 +4504,12 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     // Its player's health is theirs to keep (their game applies the hits):
     // here the puppet only carries the buffer.
     p.health = s.health;
+    // A copy held on a seat is let go the moment its owner is no longer at rest
+    // (the fight, ragdoll and vehicle paths below never reach `steer_on_foot`).
+    if let Some(held) = p.settle.held && !owner_at_rest(s) {
+        hold_copy(m, held, false);
+        p.settle.held = None;
+    }
     let seated = if foot_sample(s) { game::in_any_vehicle(m, ped) } else { None };
     let on_foot = foot_tasks_allowed(s, seated);
     if !on_foot {
@@ -5386,6 +5392,44 @@ mod settle_tests {
     }
 
     #[test]
+    fn a_copy_the_seat_keeps_pushing_out_is_held_from_its_second_put_until_the_spell_ends() {
+        let (t, ped, spot) = (Instant::now(), Guid { low: 2, high: 0 }, Vector3::new(1.0, 2.0, 3.0));
+        let mut spell = Settle::default();
+        spell.watch(t, ped, true, true, spot);
+        spell.put(t, spot);
+        assert!(!spell.hold_due(), "the first put is tried bare");
+        spell.put(t + SETTLE_REPUT_AFTER, spot);
+        assert!(spell.hold_due());
+        spell.held = Some(ped);
+        assert!(!spell.hold_due(), "held once");
+        // Still at rest, same place, same ped: still held.
+        spell.watch(t + SETTLE_REPUT_AFTER * 3, ped, true, true, spot);
+        assert_eq!(spell.held, Some(ped));
+        // The owner stands up, moves, or the copy is another ped: let go.
+        let mut up = Settle { held: Some(ped), ..Default::default() };
+        up.watch(t, ped, true, true, spot);
+        up.held = Some(ped);
+        up.watch(t, ped, false, true, spot);
+        assert_eq!(up.held, None);
+        let mut other = Settle { held: Some(ped), ped: Some(ped), ..Default::default() };
+        other.watch(t, Guid { low: 3, high: 0 }, true, true, spot);
+        assert_eq!(other.held, None);
+        let mut moved = Settle { held: Some(ped), ped: Some(ped), at: Some(spot), ..Default::default() };
+        moved.watch(t, ped, true, true, Vector3::new(9.0, 2.0, 3.0));
+        assert_eq!(moved.held, None);
+    }
+
+    #[test]
+    fn the_state_alone_says_when_a_held_copy_is_let_go() {
+        let sit = PlayerState { health: 200, ..PlayerState::default() };
+        assert!(owner_at_rest(&sit));
+        for flag in [flags::WALKING, flags::RUNNING, flags::RAGDOLL, flags::DEAD, flags::IN_VEHICLE, flags::JUMPING] {
+            assert!(!owner_at_rest(&PlayerState { flags: flag, ..sit }), "flag {flag}");
+        }
+        assert!(!owner_at_rest(&PlayerState { health: 0, ..sit }));
+    }
+
+    #[test]
     fn the_settle_rearms_the_tick_the_owner_moves() {
         let (t, ped, spot) = (Instant::now(), Guid { low: 2, high: 0 }, Vector3::new(1.0, 2.0, 3.0));
         let settled = |t0: Instant| {
@@ -5518,6 +5562,11 @@ const SETTLE_REPUT_AFTER: Duration = Duration::from_secs(1);
 /// ...up to this many puts in one still spell, so a seat that always throws
 /// the copy out is not fought every second (no freeze, no twitch).
 const SETTLE_PUTS_MAX: u32 = 4;
+/// A copy put this many times in one still spell and found off its place each
+/// time is not being pushed once but held out (check-658-1218b, 2026-12-19:
+/// every put 0.44 m high and 0.40 m out, the same each time, 4 puts a second).
+/// From this put on it is held: no collision, frozen, until the spell ends.
+const SETTLE_HOLD_FROM_PUT: u32 = 2;
 
 /// What a still, posed owner and its copy look like on one tick.
 #[derive(Clone, Copy)]
@@ -5552,6 +5601,24 @@ fn settle_owner_still(c: &SettleCase) -> bool {
         && !player_airborne(c.flags, c.vertical_speed) && c.posed
 }
 
+/// The state alone says the owner is at rest (the pose is judged by the spell).
+fn owner_at_rest(s: &PlayerState) -> bool {
+    settle_owner_still(&SettleCase {
+        flags: s.flags, health: s.health, speed: s.speed, vertical_speed: s.velocity[2],
+        posed: true, still_for: Duration::ZERO, copy_speed: 0.0, flat: 0.0, dz: 0.0,
+        error: 0.0, snap: 0.0, reacting: false, swinging: false, settled: false,
+    })
+}
+
+/// Hold a seated player's copy on its place, or let it go: a bench's collision
+/// lifts and pushes a standing copy out of the seated body's place, so while
+/// the owner sits it has no collision and does not move.
+fn hold_copy(m: &Mod, ped: Guid, on: bool) {
+    use larp_mod_api::{Args, natives as n};
+    m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(!on).bool(!on));
+    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(on));
+}
+
 /// Whether the copy is far enough off its owner's place to settle.
 fn settle_gap(flat: f32, dz: f32) -> bool {
     flat > SETTLE_XY_M || dz.abs() >= crate::walk::CONVERGE_Z_DEADBAND_M
@@ -5582,6 +5649,8 @@ struct Settle {
     /// When the copy was last put, and how many puts this spell has made.
     put_at: Option<Instant>,
     puts: u32,
+    /// The copy is held on its place (no collision, frozen); a new spell drops it.
+    held: Option<Guid>,
 }
 
 impl Settle {
@@ -5595,6 +5664,12 @@ impl Settle {
             Some(at) => self.puts >= SETTLE_PUTS_MAX
                 || now.saturating_duration_since(at) < SETTLE_REPUT_AFTER,
         }
+    }
+
+    /// The copy just put should be held on its place: the seat has already
+    /// pushed it out once, and every put since lands at the same wrong spot.
+    fn hold_due(&self) -> bool {
+        self.held.is_none() && self.puts >= SETTLE_HOLD_FROM_PUT
     }
 
     /// The copy was put on `target` now.
@@ -5708,7 +5783,9 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     // rides out a late one (#386 sends a still player's poses ~100 ms apart).
     let at_rest = player_replica && p.handback == Handback::Idle
         && settle_owner_still(&SettleCase { posed: true, ..case });
+    let held_before = p.settle.held;
     case.still_for = p.settle.watch(now, ped, at_rest, case.posed, target);
+    if let (Some(old), None) = (held_before, p.settle.held) { hold_copy(m, old, false); }
     case.settled = p.settle.done(now);
     if case.still_for >= SETTLE_STILL && !case.settled && settle_gap(flat_error, sunk) {
         case.copy_speed = world::speed(m, ped);
@@ -5839,6 +5916,10 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     let hold = player_replica && !swinging && !reacting && p.fought_at.is_some();
     if settle && world::set_coords_heading_no_offset(m, ped, target, s.heading).is_some() {
         p.settle.put(now, target);
+        if p.settle.hold_due() {
+            hold_copy(m, ped, true);
+            p.settle.held = Some(ped);
+        }
         p.walk.reset(m, Some(ped));
         p.doing = "settled where its still owner is";
         // At most SETTLE_PUTS_MAX a spell: the host log (what the check steps
