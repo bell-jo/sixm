@@ -5356,6 +5356,36 @@ mod settle_tests {
     }
 
     #[test]
+    fn a_put_copy_pushed_out_again_is_put_again_a_few_times() {
+        let (t, ped, spot) = (Instant::now(), Guid { low: 2, high: 0 }, Vector3::new(1.0, 2.0, 3.0));
+        let mut spell = Settle::default();
+        assert!(!spell.done(t));
+        spell.watch(t, ped, true, true, spot);
+        spell.put(t, spot);
+        // Just put: not again, even if the copy is already off (the bench's push).
+        assert!(spell.done(t + Duration::from_millis(500)));
+        assert!(!foot_settle_due(&SettleCase { settled: spell.done(t + Duration::from_millis(500)), ..capture() }));
+        // A second later, found off its place again: due again, same spell.
+        let mut now = t + SETTLE_REPUT_AFTER;
+        assert!(!spell.done(now));
+        assert!(foot_settle_due(&SettleCase { settled: spell.done(now), ..capture() }));
+        assert_eq!(spell.watch(now, ped, true, true, spot), SETTLE_STILL);
+        assert!(spell.at.is_some(), "the same spell goes on");
+        // A copy that stays on its place is not due: the gap gate says so.
+        assert!(!foot_settle_due(&SettleCase { flat: 0.05, dz: 0.05, settled: spell.done(now), ..capture() }));
+        // The budget: SETTLE_PUTS_MAX puts, then no more this spell.
+        for _ in 1..SETTLE_PUTS_MAX {
+            spell.put(now, spot);
+            now += SETTLE_REPUT_AFTER;
+        }
+        assert_eq!(spell.puts, SETTLE_PUTS_MAX);
+        assert!(spell.done(now + Duration::from_secs(60)));
+        // A new spell (the owner stood up) starts the budget over.
+        spell.watch(now, ped, false, true, spot);
+        assert!(!spell.done(now) && spell.puts == 0);
+    }
+
+    #[test]
     fn the_settle_rearms_the_tick_the_owner_moves() {
         let (t, ped, spot) = (Instant::now(), Guid { low: 2, high: 0 }, Vector3::new(1.0, 2.0, 3.0));
         let settled = |t0: Instant| {
@@ -5482,6 +5512,12 @@ const SETTLE_STILL: Duration = Duration::from_secs(1);
 /// past a still player's poses ~90-135 ms apart (`larp-net` idle.rs) plus a
 /// late one, and short of the 500 ms after which a game lets the body go.
 const SETTLE_POSE_GRACE: Duration = Duration::from_millis(400);
+/// A put copy that is found off its place again (a bench's collision pushed it
+/// out; seen 2026-12-18, hovering ~1 m up) is put once more after this long...
+const SETTLE_REPUT_AFTER: Duration = Duration::from_secs(1);
+/// ...up to this many puts in one still spell, so a seat that always throws
+/// the copy out is not fought every second (no freeze, no twitch).
+const SETTLE_PUTS_MAX: u32 = 4;
 
 /// What a still, posed owner and its copy look like on one tick.
 #[derive(Clone, Copy)]
@@ -5502,7 +5538,7 @@ struct SettleCase {
     snap: f32,
     reacting: bool,
     swinging: bool,
-    /// Already settled this still spell.
+    /// Settled this still spell and not due again ([`Settle::done`]).
     settled: bool,
 }
 
@@ -5543,9 +5579,31 @@ struct Settle {
     unposed: Option<Instant>,
     /// How many such lapses the spell has ridden out.
     lapses: u32,
+    /// When the copy was last put, and how many puts this spell has made.
+    put_at: Option<Instant>,
+    puts: u32,
 }
 
 impl Settle {
+    /// Whether the copy needs no put now: none is made while the last one is
+    /// fresh, and none past [`SETTLE_PUTS_MAX`]. A put copy found off its
+    /// place again after [`SETTLE_REPUT_AFTER`] is put again (the gap gates
+    /// are the same as the first put's).
+    fn done(&self, now: Instant) -> bool {
+        match self.put_at {
+            None => false,
+            Some(at) => self.puts >= SETTLE_PUTS_MAX
+                || now.saturating_duration_since(at) < SETTLE_REPUT_AFTER,
+        }
+    }
+
+    /// The copy was put on `target` now.
+    fn put(&mut self, now: Instant, target: Vector3) {
+        self.at = Some(target);
+        self.put_at = Some(now);
+        self.puts += 1;
+    }
+
     /// A new spell begins when the owner is not at rest (a speed, a move flag,
     /// `RAGDOLL`, `DEAD`, a vehicle), a handback runs (the caller says not at
     /// rest), the pose has not drawn it for longer than [`SETTLE_POSE_GRACE`],
@@ -5651,7 +5709,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     let at_rest = player_replica && p.handback == Handback::Idle
         && settle_owner_still(&SettleCase { posed: true, ..case });
     case.still_for = p.settle.watch(now, ped, at_rest, case.posed, target);
-    case.settled = p.settle.at.is_some();
+    case.settled = p.settle.done(now);
     if case.still_for >= SETTLE_STILL && !case.settled && settle_gap(flat_error, sunk) {
         case.copy_speed = world::speed(m, ped);
     }
@@ -5780,12 +5838,16 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     }
     let hold = player_replica && !swinging && !reacting && p.fought_at.is_some();
     if settle && world::set_coords_heading_no_offset(m, ped, target, s.heading).is_some() {
-        p.settle.at = Some(target);
+        p.settle.put(now, target);
         p.walk.reset(m, Some(ped));
         p.doing = "settled where its still owner is";
+        // At most SETTLE_PUTS_MAX a spell: the host log (what the check steps
+        // read) and, when it is on, the pvp log.
+        let line = format!("foot_settle id={} flat={flat_error:.2} dz={sunk:.2} still_for={}ms lapses={} put={}",
+            p.owner.map_or(-1, i64::from), case.still_for.as_millis(), p.settle.lapses, p.settle.puts);
+        m.log(&line);
         if crate::pvplog::on() {
-            crate::pvplog::line("foot_settle", &format!("id={} flat={flat_error:.2} dz={sunk:.2} still_for={}ms lapses={}",
-                p.owner.map_or(-1, i64::from), case.still_for.as_millis(), p.settle.lapses));
+            crate::pvplog::line("foot_settle", line.trim_start_matches("foot_settle "));
         }
         return;
     }
